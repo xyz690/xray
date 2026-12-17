@@ -210,12 +210,8 @@ print_qr_text() {
 # 参数: $1 字段名  $2 字段值  $3 可选颜色转义码
 _info_row() {
 	local label="$1" value="$2" color="${3:-}"
-	local chars bytes width pad_len spaces=""
-	# 借助 jq 按 UTF-8 字符数计算，避免系统默认 LANG=C 时 bash ${#var} 误按字节计数导致冒号错位
-	chars="$(jq -rn --arg s "$label" '$s | length')"
-	bytes="$(LC_ALL=C printf '%s' "$label" | wc -c)"
-	# UTF-8 中每个汉字占 3 字节、终端显示宽 2 列：视觉宽度 = 字符数 + (字节数 - 字符数) / 2
-	width=$((chars + (bytes - chars) / 2))
+	local width pad_len spaces=""
+	str_display_width "$label" width
 	pad_len=$((28 - width))
 	((pad_len < 1)) && pad_len=1
 	printf -v spaces '%*s' "$pad_len" ""
@@ -416,9 +412,7 @@ nodes_print_table() {
 		return 0
 	fi
 
-	printf '\n%b%-4s %-24s %-22s %-14s %-24s%b\n' "$BOLD" "序号" "节点名称 (Tag)" "协议类型" "对外端口" "摘要说明" "$NC"
-	print_line
-
+	local rows=("序号"$'\t'"节点名称 (Tag)"$'\t'"协议类型"$'\t'"对外端口"$'\t'"摘要说明")
 	local idx=1 cfg ntype port summary
 	for t in "${tags[@]}"; do
 		cfg="${XRAY_CONFD_DIR}/${t}.json"
@@ -467,8 +461,9 @@ nodes_print_table() {
 			ucnt="$(node_user_count "$t")"
 			((ucnt > 1)) && summary="${summary} (${ucnt}人)"
 		fi
-		printf '%-4d %-24s %-22s %-14s %-24s\n' "$idx" "$t" "$ntype" "$port" "$summary"
+		rows+=("${idx}"$'\t'"${t}"$'\t'"${ntype}"$'\t'"${port}"$'\t'"${summary}")
 		((idx += 1))
 	done
-	print_line
+	printf '\n'
+	print_table "${rows[@]}"
 }

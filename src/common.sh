@@ -27,8 +27,128 @@ die() {
 }
 
 # 打印分隔线
+# 参数: $1 可选，分隔线宽度（默认 58）
 print_line() {
-	printf '%b----------------------------------------------------------%b\n' "$GRAY" "$NC"
+	local len="${1:-58}" line=""
+	((len < 1)) && len=58
+	printf -v line '%*s' "$len" ""
+	printf '%b%s%b\n' "$GRAY" "${line// /-}" "$NC"
+}
+
+# 计算字符串的终端显示宽度（ASCII 与 2 字节字符计 1 列，中文/全角/Emoji 等 3-4 字节 UTF-8 字符计 2 列）
+# 参数: $1 字符串  $2 可选，接收结果的变量名（省略时输出到 stdout）
+str_display_width() {
+	# 内部变量统一加 _sdw_ 前缀，避免动态作用域下与调用方传入的同名接收变量（如 width）发生遮蔽
+	local _sdw_s="$1" _sdw_out="${2:-}"
+	# 临时切换 LC_ALL=C 按 UTF-8 字节特征统计，兼容未安装 UTF-8 locale 的精简容器且无需外部进程
+	local LC_ALL=C
+	local _sdw_no_cont _sdw_no_wide _sdw_val
+	_sdw_no_cont="${_sdw_s//[$'\x80'-$'\xbf']/}"
+	_sdw_no_wide="${_sdw_no_cont//[$'\xe0'-$'\xff']/}"
+	_sdw_val=$((${#_sdw_no_cont} * 2 - ${#_sdw_no_wide}))
+	if [[ -n "$_sdw_out" ]]; then
+		printf -v "$_sdw_out" '%d' "$_sdw_val"
+	else
+		printf '%d\n' "$_sdw_val"
+	fi
+}
+
+# 按终端视觉宽度动态对齐并打印制表符分隔的表格（首行为表头，自动适配中英文宽字符与超长列）
+# 参数: [--indent <前缀>] [--gap <列间距，默认2>] <表头TSV> [数据行TSV...]
+print_table() {
+	local indent="" gap=2
+	while (($# > 0)); do
+		case "$1" in
+		--indent)
+			indent="${2:-}"
+			shift 2
+			;;
+		--gap)
+			gap="${2:-2}"
+			shift 2
+			;;
+		--)
+			shift
+			break
+			;;
+		*)
+			break
+			;;
+		esac
+	done
+	(($# == 0)) && return 0
+
+	local rows=("$@")
+	local col_widths=() ncols=0
+	local row rest cell idx w
+
+	# 第一遍扫描：统计每列的最大显示宽度（严格按单个 Tab 切分，避免空列被 IFS 折叠）
+	for row in "${rows[@]}"; do
+		local cells=()
+		rest="$row"
+		while [[ "$rest" == *$'\t'* ]]; do
+			cells+=("${rest%%$'\t'*}")
+			rest="${rest#*$'\t'}"
+		done
+		cells+=("$rest")
+
+		idx=0
+		for cell in "${cells[@]}"; do
+			str_display_width "$cell" w
+			if ((idx >= ${#col_widths[@]})); then
+				col_widths[idx]=$w
+			elif ((w > col_widths[idx])); then
+				col_widths[idx]=$w
+			fi
+			idx=$((idx + 1))
+		done
+		((idx > ncols)) && ncols=$idx
+	done
+
+	# 计算整表视觉总宽用于绘制自适应分隔线
+	local total_width=0 c
+	for ((c = 0; c < ncols; c++)); do
+		total_width=$((total_width + col_widths[c]))
+	done
+	((ncols > 1)) && total_width=$((total_width + gap * (ncols - 1)))
+	((total_width < 20)) && total_width=20
+
+	# 第二遍输出：首行加粗作表头，上下附等宽分隔线，末列不补尾随空格
+	local r_idx=0 pad_len spaces line_buf last_idx
+	for row in "${rows[@]}"; do
+		local cells=()
+		rest="$row"
+		while [[ "$rest" == *$'\t'* ]]; do
+			cells+=("${rest%%$'\t'*}")
+			rest="${rest#*$'\t'}"
+		done
+		cells+=("$rest")
+
+		line_buf=""
+		last_idx=$((${#cells[@]} - 1))
+		for ((c = 0; c <= last_idx; c++)); do
+			cell="${cells[c]}"
+			line_buf+="$cell"
+			if ((c < last_idx)); then
+				str_display_width "$cell" w
+				pad_len=$((col_widths[c] - w + gap))
+				((pad_len < 1)) && pad_len=1
+				printf -v spaces '%*s' "$pad_len" ""
+				line_buf+="$spaces"
+			fi
+		done
+
+		if ((r_idx == 0)); then
+			printf '%s%b%s%b\n' "$indent" "$BOLD" "$line_buf" "$NC"
+			printf '%s' "$indent"
+			print_line "$total_width"
+		else
+			printf '%s%s\n' "$indent" "$line_buf"
+		fi
+		r_idx=$((r_idx + 1))
+	done
+	printf '%s' "$indent"
+	print_line "$total_width"
 }
 
 # 打印带标题的区块头

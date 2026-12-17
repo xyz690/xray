@@ -136,13 +136,12 @@ node_users_print_table() {
 	fi
 
 	printf '\n%b节点 %s (%s) 用户列表:%b\n' "$BOLD" "$tag" "$ntype" "$NC"
-	printf '  %-6s %-22s %s\n' "序号" "用户名 (Email / User)" "凭证 (UUID / Password)"
-	print_line
+	local rows=("序号"$'\t'"用户名 (Email / User)"$'\t'"凭证 (UUID / Password)")
 	local idx name cred
 	while IFS=$'\t' read -r idx name cred; do
-		printf '  %-6s %-22s %s\n' "$idx" "$name" "$cred"
+		rows+=("${idx}"$'\t'"${name}"$'\t'"${cred}")
 	done < <(node_list_users "$tag")
-	print_line
+	print_table --indent "  " "${rows[@]}"
 }
 
 # 为指定节点新增一个用户（经 xray run -test 原子校验通过后生效）
