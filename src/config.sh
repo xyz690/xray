@@ -29,11 +29,37 @@ block_ad=${3:-0}
 EOF
 }
 
+# 读取访问日志开关状态（默认关闭 access.log 防止长期运行撑爆小盘 VPS，仅保留 error.log）
+# 产出变量: LOG_ACCESS_ENABLED (0=关闭 / 1=开启)
+logging_load_state() {
+	LOG_ACCESS_ENABLED=0
+	if [[ -f "${XRAY_LOG_STATE:-}" ]]; then
+		local k v
+		while IFS='=' read -r k v; do
+			case "$k" in
+			access_log) [[ "$v" == "0" || "$v" == "1" ]] && LOG_ACCESS_ENABLED="$v" ;;
+			esac
+		done <"$XRAY_LOG_STATE"
+	fi
+}
+
+# 保存访问日志开关状态
+# 参数: $1 access_log(0/1)
+logging_save_state() {
+	mkdir -p "$XRAY_STATE_DIR"
+	cat >"$XRAY_LOG_STATE" <<EOF
+access_log=${1:-0}
+EOF
+	LOG_ACCESS_ENABLED="${1:-0}"
+}
+
 # 生成基础 config.json 内容（输出到 stdout）
 # 包含 log、outbounds (direct/block) 与按开关组装的 routing 规则
 build_base_config_json() {
 	routing_load_state
-	local rules="[]"
+	logging_load_state
+	local rules="[]" access_dest="none"
+	[[ "$LOG_ACCESS_ENABLED" == "1" ]] && access_dest="$XRAY_ACCESS_LOG"
 
 	# 仅当 geoip.dat 存在或处于测试生成阶段时按开关装配规则
 	if [[ "$ROUTE_BLOCK_PRIVATE" == "1" ]]; then
@@ -55,7 +81,7 @@ build_base_config_json() {
 	fi
 
 	jq -n \
-		--arg access_log "$XRAY_ACCESS_LOG" \
+		--arg access_log "$access_dest" \
 		--arg error_log "$XRAY_ERROR_LOG" \
 		--argjson rules "$rules" \
 		--argjson direct "$direct_outbound" \
@@ -235,4 +261,120 @@ remove_node_files() {
 	rm -f "${XRAY_CONFD_DIR}/${tag}.json" "${XRAY_META_DIR}/${tag}.json"
 	# 清理该节点专属自签名证书（若有）
 	rm -f "${XRAY_CERT_DIR}/${tag}.crt" "${XRAY_CERT_DIR}/${tag}.key"
+}
+
+# 将全部 Xray 配置、证书、状态文件与 Caddy 站点打包备份为 tar.gz
+# 参数: $1 可选，输出归档文件路径（留空默认 /root/xray-backup-YYYYMMDD-HHMMSS.tar.gz）
+# 输出: 最终生成的归档路径（stdout）
+# 返回: 0 成功 / 1 失败
+config_backup() {
+	local out_file="${1:-}"
+	if [[ ! -d "$XRAY_CONF_DIR" ]]; then
+		log_err "未找到 Xray 配置目录 (${XRAY_CONF_DIR})，无可备份内容。"
+		return 1
+	fi
+	if [[ -z "$out_file" ]]; then
+		local base_dir="${XRAYCTL_PREFIX}/root"
+		[[ -w "$base_dir" || ! -e "$base_dir" ]] || base_dir="/tmp"
+		out_file="${base_dir}/xray-backup-$(date '+%Y%m%d-%H%M%S').tar.gz"
+	fi
+
+	local stage
+	stage="$(mktemp -d)"
+	mkdir -p "${stage}/xray"
+	cp -a "${XRAY_CONF_DIR}/." "${stage}/xray/" 2>/dev/null || {
+		rm -rf "$stage"
+		log_err "复制 Xray 配置目录失败。"
+		return 1
+	}
+
+	local has_caddy=0
+	if [[ -d "${CADDY_CONFD_DIR:-}" ]] && compgen -G "${CADDY_CONFD_DIR}/*.conf" >/dev/null 2>&1; then
+		mkdir -p "${stage}/caddy-confd"
+		cp -a "${CADDY_CONFD_DIR}/." "${stage}/caddy-confd/" 2>/dev/null || true
+		has_caddy=1
+	fi
+
+	jq -nc \
+		--arg ver "${XRAYCTL_VERSION:-v1.0.0}" \
+		--arg created "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+		--argjson has_caddy "$has_caddy" \
+		'{format:"xrayctl-backup-v1", xrayctl_version:$ver, created_at:$created, has_caddy:($has_caddy == 1)}' >"${stage}/manifest.json"
+
+	mkdir -p "$(dirname "$out_file")"
+	if ! tar -czf "$out_file" -C "$stage" .; then
+		rm -rf "$stage"
+		log_err "打包备份文件失败: ${out_file}"
+		return 1
+	fi
+	chmod 600 "$out_file" 2>/dev/null || true
+	rm -rf "$stage"
+	printf '%s\n' "$out_file"
+	return 0
+}
+
+# 从备份归档恢复配置（先在临时目录通过 xray run -test 预校验，失败绝不破坏当前运行配置）
+# 参数: $1 备份归档文件路径（.tar.gz）
+# 返回: 0 成功 / 1 失败
+config_restore() {
+	local archive="$1"
+	if [[ -z "$archive" || ! -f "$archive" ]]; then
+		log_err "备份文件不存在: ${archive}"
+		return 1
+	fi
+
+	local stage
+	stage="$(mktemp -d)"
+	if ! tar -xzf "$archive" -C "$stage" 2>/dev/null; then
+		rm -rf "$stage"
+		log_err "解压备份文件失败，请确认文件完整且为有效的 tar.gz 归档。"
+		return 1
+	fi
+
+	local src_xray="${stage}/xray"
+	if [[ ! -f "${src_xray}/config.json" || ! -d "${src_xray}/conf.d" ]]; then
+		rm -rf "$stage"
+		log_err "备份文件结构无效（缺少 xray/config.json 或 xray/conf.d）。"
+		return 1
+	fi
+
+	# 预校验备份中的配置能否通过 Xray 校验，避免导入损坏配置导致服务崩溃
+	if ! xray_test_config "${src_xray}/config.json" "${src_xray}/conf.d"; then
+		rm -rf "$stage"
+		return 1
+	fi
+
+	mkdir -p "$XRAY_CONF_DIR" "$XRAY_CONFD_DIR" "$XRAY_CERT_DIR" "$XRAY_STATE_DIR" "$XRAY_META_DIR" "$XRAY_LOG_DIR"
+
+	# 备份一份当前目录以便异常回滚，再原子替换 Xray 配置目录内容
+	local rollback_dir="${stage}/prev_xray"
+	mkdir -p "$rollback_dir"
+	cp -a "${XRAY_CONF_DIR}/." "$rollback_dir/" 2>/dev/null || true
+
+	rm -rf "${XRAY_CONF_DIR:?}"/*
+	if ! cp -a "${src_xray}/." "${XRAY_CONF_DIR}/"; then
+		rm -rf "${XRAY_CONF_DIR:?}"/*
+		cp -a "${rollback_dir}/." "${XRAY_CONF_DIR}/" 2>/dev/null || true
+		rm -rf "$stage"
+		log_err "写入恢复配置失败，已自动回滚原配置。"
+		return 1
+	fi
+
+	# 若备份包含 Caddy 站点配置，同步恢复（如尚未安装 Caddy 则按需安装）
+	if [[ -d "${stage}/caddy-confd" ]] && compgen -G "${stage}/caddy-confd/*.conf" >/dev/null 2>&1; then
+		if [[ -z "${XRAYCTL_PREFIX:-}" ]] && declare -F caddy_ensure_installed >/dev/null 2>&1; then
+			caddy_ensure_installed || log_warn "按需安装 Caddy 失败，请稍后手动检查 VLESS-XHTTP-TLS 站点。"
+		fi
+		mkdir -p "$CADDY_CONFD_DIR"
+		rm -f "${CADDY_CONFD_DIR}"/*.conf
+		cp -a "${stage}/caddy-confd/." "${CADDY_CONFD_DIR}/"
+		if [[ -z "${XRAYCTL_PREFIX:-}" ]] && declare -F caddy_apply >/dev/null 2>&1; then
+			caddy_apply || log_warn "Caddy 重载返回异常，请运行 'xr doctor' 检查。"
+		fi
+	fi
+
+	# 恢复后重新生成一次基础配置以适配当前主机路径/版本状态，保证日志目录与路由一致
+	write_base_config || true
+	rm -rf "$stage"
+	return 0
 }

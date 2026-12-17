@@ -28,30 +28,35 @@ done
 # 打印 CLI 帮助文档
 show_help() {
 	cat <<EOF
-Xray 管理工具 (xrayctl ${XRAYCTL_VERSION})
+Xray 管理工具 (xr ${XRAYCTL_VERSION})
 
 用法:
-  xrayctl                        打开中文交互式管理菜单（短别名: xr）
-  xrayctl list                   列出全部已配置节点
-  xrayctl info [tag] [user]      查看节点详细参数、分享链接与二维码
-  xrayctl url [tag] [user]       仅输出节点分享链接（便于脚本复制）
-  xrayctl qr [tag] [user]        输出节点终端二维码
-  xrayctl add [协议] [选项...]    添加新节点（不带参数进入中文向导）
-  xrayctl edit [tag]             修改已有节点参数或管理节点多用户
-  xrayctl user [list|add|del|info|url|qr] [tag] [user]  单节点多用户管理
-  xrayctl del [tag] [--yes]      删除节点并自动回收端口与规则
+  xr                        打开中文交互式管理菜单（完整命令: xrayctl）
+  xr list                   列出全部已配置节点
+  xr info [tag] [user]      查看节点详细参数、分享链接与二维码
+  xr url [tag] [user]       仅输出节点分享链接（便于脚本复制）
+  xr qr [tag] [user]        输出节点终端二维码
+  xr export [--base64]      批量导出全部节点与多用户分享链接
+  xr add [协议] [选项...]    添加新节点（不带参数进入中文向导）
+  xr edit [tag]             修改已有节点参数或管理节点多用户
+  xr user [list|add|del|info|url|qr] [tag] [user]  单节点多用户管理（不带参数进入交互管理）
+  xr del [tag] [--yes]      删除节点并自动回收端口与规则
 
 运维与排错:
-  xrayctl doctor                 一键体检与新手中文排错报告
-  xrayctl status|start|stop|restart  控制 xray.service
-  xrayctl test                   校验当前 Xray 全量配置语法
-  xrayctl log | logerr           查看访问日志 / 错误日志
-  xrayctl firewall [status|sync] 查看或同步本地防火墙端口放行规则
-  xrayctl routing [status|private|bt|ad] [on|off]  管理安全路由规则
-  xrayctl bbr                    一键开启 TCP BBR 拥塞控制加速
-  xrayctl update [core|geo|script|caddy] [ver]     更新指定组件
-  xrayctl uninstall [--yes]      彻底卸载 Xray 及管理脚本
-  xrayctl version                显示脚本与 Xray 内核版本
+  xr doctor                 一键体检与新手中文排错报告
+  xr status|start|stop|restart  控制 xray.service
+  xr test                   校验当前 Xray 全量配置语法
+  xr log [status|on|off]    查看访问日志或切换开关（默认关闭防占满磁盘）
+  xr logerr                 查看错误日志
+  xr host [status|auto|ipv4|ipv6|<域名或IP>]  设置节点对外连接地址
+  xr firewall [status|sync] 查看或同步本地防火墙端口放行规则
+  xr routing [status|private|bt|ad] [on|off]  管理安全路由规则
+  xr bbr                    一键开启 TCP BBR 拥塞控制加速
+  xr backup [输出路径]       一键备份全部节点配置与证书 (.tar.gz)
+  xr restore <归档> [--yes]  从备份归档恢复配置（内建校验回滚）
+  xr update [core|geo|script|caddy] [ver]     更新指定组件
+  xr uninstall [--yes]      彻底卸载 Xray 及管理脚本
+  xr version                显示脚本与 Xray 内核版本
 
 支持的协议代号:
   抗封锁公网: vless-reality, vless-xhttp-reality, vless-xhttp-tls, hysteria2
@@ -70,7 +75,7 @@ main() {
 		return 0
 		;;
 	-v | --version | version)
-		printf 'xrayctl %s\n' "$XRAYCTL_VERSION"
+		printf 'xr (xrayctl) %s\n' "$XRAYCTL_VERSION"
 		if [[ -x "$XRAY_BIN" ]]; then
 			"$XRAY_BIN" version | head -n1
 		fi
@@ -103,6 +108,9 @@ main() {
 		url="$(node_share_url "$tag" "${2:-}")" || die "节点 ${tag} 无客户端分享链接。"
 		print_qr_text "$url"
 		;;
+	export | exp)
+		cmd_export "$@"
+		;;
 	add | a)
 		cmd_add "$@"
 		;;
@@ -132,10 +140,19 @@ main() {
 		fi
 		;;
 	log)
-		[[ -f "$XRAY_ACCESS_LOG" ]] && tail -n 50 "$XRAY_ACCESS_LOG" || log_info "暂无访问日志。"
+		cmd_log "$@"
 		;;
 	logerr)
 		[[ -f "$XRAY_ERROR_LOG" ]] && tail -n 50 "$XRAY_ERROR_LOG" || log_info "暂无错误日志。"
+		;;
+	host)
+		cmd_host "$@"
+		;;
+	backup)
+		cmd_backup "$@"
+		;;
+	restore)
+		cmd_restore "$@"
 		;;
 	firewall | fw)
 		if [[ "${1:-status}" == "sync" ]]; then

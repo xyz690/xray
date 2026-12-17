@@ -156,7 +156,7 @@ node_user_add() {
 	local ntype
 	ntype="$(node_detect_type "$tag")"
 	if ! proto_supports_multi_user "$ntype"; then
-		log_err "协议 ${ntype} 不支持单端口多用户管理，如需隔离请使用 'xrayctl add' 新建节点。"
+		log_err "协议 ${ntype} 不支持单端口多用户管理，如需隔离请使用 'xr add' 新建节点。"
 		return 1
 	fi
 
@@ -209,7 +209,7 @@ node_user_add() {
 	write_node_atomic "$tag" "$inbound_json" "$meta_json" || return 1
 	if [[ -z "${XRAYCTL_PREFIX:-}" ]] && command -v systemctl >/dev/null 2>&1; then
 		svc_action restart xray || {
-			log_err "重启 xray.service 失败，请执行 'xrayctl doctor' 检查。"
+			log_err "重启 xray.service 失败，请执行 'xr doctor' 检查。"
 			return 1
 		}
 	fi
@@ -235,7 +235,7 @@ node_user_del() {
 	local count
 	count="$(node_user_count "$tag")"
 	if ((count <= 1)); then
-		log_err "节点 ${tag} 当前仅剩 1 个用户，无法删除（如需移除整个节点请执行 'xrayctl del ${tag}'）。"
+		log_err "节点 ${tag} 当前仅剩 1 个用户，无法删除（如需移除整个节点请执行 'xr del ${tag}'）。"
 		return 1
 	fi
 
@@ -263,7 +263,7 @@ node_user_del() {
 	write_node_atomic "$tag" "$inbound_json" "$meta_json" || return 1
 	if [[ -z "${XRAYCTL_PREFIX:-}" ]] && command -v systemctl >/dev/null 2>&1; then
 		svc_action restart xray || {
-			log_err "重启 xray.service 失败，请执行 'xrayctl doctor' 检查。"
+			log_err "重启 xray.service 失败，请执行 'xr doctor' 检查。"
 			return 1
 		}
 	fi

@@ -37,7 +37,7 @@ node_detect_type() {
 	esac
 }
 
-# 解析节点连接地址（优先域名，否则本机公网 IP）
+# 解析节点连接地址（优先节点专属域名，再按本机对外地址偏好解析 IPv4 / IPv6 / 自定义地址）
 # 参数: $1 tag
 _node_connect_host() {
 	local tag="$1" cfg="${XRAY_CONFD_DIR}/${1}.json"
@@ -52,7 +52,7 @@ _node_connect_host() {
 		printf '%s\n' "$listen"
 		return 0
 	fi
-	get_public_ip auto 2>/dev/null || printf 'YOUR_SERVER_IP\n'
+	public_host_resolve 2>/dev/null || printf 'YOUR_SERVER_IP\n'
 }
 
 # 推导 REALITY 公钥（优先读元数据，缺失时用 xray x25519 -i 反推）
@@ -231,6 +231,14 @@ node_print_info() {
 		return 1
 	fi
 
+	# 在父 shell 预热公网 IP 缓存，避免后文 _node_connect_host 与 node_share_url 重复请求外网
+	public_host_load
+	case "$PUBLIC_HOST_MODE" in
+	ipv4) refresh_public_ip_cache 4 ;;
+	ipv6) refresh_public_ip_cache 6 ;;
+	auto) refresh_public_ip_cache auto ;;
+	esac
+
 	local ntype host port idx=0 ucount=1 uname=""
 	ntype="$(node_detect_type "$tag")"
 	host="$(_node_connect_host "$tag")"
@@ -393,11 +401,56 @@ node_print_info() {
 		fi
 		if ((ucount > 1)) && [[ -z "$user_ref" ]]; then
 			print_line
-			printf '%b提示%b: 该节点共有 %d 个用户，查看其他用户请用: xrayctl user info %s <用户名>\n' "$GRAY" "$NC" "$ucount" "$tag"
+			printf '%b提示%b: 该节点共有 %d 个用户，查看其他用户请用: xr user info %s <用户名>\n' "$GRAY" "$NC" "$ucount" "$tag"
 		fi
 		print_line
+		printf '%b快速导入%b: 电脑端 v2rayN 复制上方链接按 Ctrl+V；手机端 v2rayNG / Shadowrocket / Karing 扫码或点「+」从剪贴板导入后开启代理（如终端二维码变形扫不出，直接复制链接更稳）。\n' "$GRAY" "$NC"
 		printf '%b推荐客户端%b: Windows/Linux/macOS 用 v2rayN / Karing；Android 用 v2rayNG / Karing；iOS 用 Shadowrocket / Happ / Karing（请保持内核较新）。\n' "$GRAY" "$NC"
 	fi
+}
+
+# 批量导出全部节点（含多用户）的客户端分享链接，自动跳过无客户端链接的端口转发节点
+# 参数: $1 可选，传 base64 输出 Base64 订阅编码文本；默认逐行明文输出
+# 返回: 0 成功导出至少 1 条 / 1 无可导出链接
+nodes_export_urls() {
+	local fmt="${1:-plain}"
+	public_host_load
+	case "$PUBLIC_HOST_MODE" in
+	ipv4) refresh_public_ip_cache 4 ;;
+	ipv6) refresh_public_ip_cache 6 ;;
+	auto) refresh_public_ip_cache auto ;;
+	esac
+
+	local urls=() tag ntype ucnt i u
+	while IFS= read -r tag; do
+		[[ -n "$tag" ]] || continue
+		ntype="$(node_detect_type "$tag")"
+		if declare -F proto_supports_multi_user >/dev/null 2>&1 && proto_supports_multi_user "$ntype" && declare -F node_user_count >/dev/null 2>&1; then
+			ucnt="$(node_user_count "$tag")"
+			for ((i = 1; i <= ucnt; i++)); do
+				if u="$(node_share_url "$tag" "$i" 2>/dev/null)" && [[ -n "$u" ]]; then
+					urls+=("$u")
+				fi
+			done
+		else
+			if u="$(node_share_url "$tag" 2>/dev/null)" && [[ -n "$u" ]]; then
+				urls+=("$u")
+			fi
+		fi
+	done < <(list_node_tags)
+
+	if ((${#urls[@]} == 0)); then
+		log_warn "当前没有可导出的客户端分享链接。"
+		return 1
+	fi
+
+	if [[ "$fmt" == "base64" ]]; then
+		printf '%s\n' "${urls[@]}" | base64 | tr -d '\r\n'
+		printf '\n'
+	else
+		printf '%s\n' "${urls[@]}"
+	fi
+	return 0
 }
 
 # 以表格形式列出全部节点概览
@@ -408,7 +461,7 @@ nodes_print_table() {
 	done < <(list_node_tags)
 
 	if ((${#tags[@]} == 0)); then
-		log_warn "当前尚未配置任何节点，请运行 'xrayctl add' 添加。"
+		log_warn "当前尚未配置任何节点，请运行 'xr add' 添加。"
 		return 0
 	fi
 

@@ -125,6 +125,7 @@ probe_reality_target() {
 pick_best_reality_target() {
 	local domain
 	if [[ -z "${XRAYCTL_OFFLINE:-}" && -x "$XRAY_BIN" ]]; then
+		log_info "正在探测本机低延迟且支持 TLS 1.3 的 REALITY 伪装目标，请稍候..." >&2
 		for domain in "${REALITY_DEFAULT_TARGETS[@]}"; do
 			if probe_reality_target "$domain"; then
 				printf '%s\n' "$domain"

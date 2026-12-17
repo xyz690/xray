@@ -418,15 +418,34 @@ port_owner_desc() {
 }
 
 # 检查端口是否已被 conf.d 中已有节点配置占用
-# 参数: $1 端口号
+# 参数: $1 端口号  $2 可选，排除不计入冲突的节点 tag（修改该节点自身端口时使用）
 # 返回: 0 已配置 / 1 未配置
 is_port_configured() {
+	local port="$1" exclude_tag="${2:-}" f base p
+	[[ -d "${XRAY_CONFD_DIR:-}" ]] || return 1
+	for f in "$XRAY_CONFD_DIR"/*.json; do
+		[[ -f "$f" ]] || continue
+		base="$(basename "$f" .json)"
+		[[ -n "$exclude_tag" && "$base" == "$exclude_tag" ]] && continue
+		p="$(jq -r '.inbounds[0].port // empty' "$f" 2>/dev/null || true)"
+		if [[ "$p" == "$port" ]]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+# 查找占用指定端口的 conf.d 节点 tag（仅返回首个匹配节点，便于冲突时自动引导改端口）
+# 参数: $1 端口号
+# 输出: 节点 tag（未找到返回非 0）
+find_node_by_port() {
 	local port="$1" f p
 	[[ -d "${XRAY_CONFD_DIR:-}" ]] || return 1
 	for f in "$XRAY_CONFD_DIR"/*.json; do
 		[[ -f "$f" ]] || continue
 		p="$(jq -r '.inbounds[0].port // empty' "$f" 2>/dev/null || true)"
 		if [[ "$p" == "$port" ]]; then
+			basename "$f" .json
 			return 0
 		fi
 	done
@@ -523,7 +542,7 @@ gen_x25519_keypair() {
 }
 
 # 获取服务器公网 IP（支持 XRAYCTL_PUBLIC_IP 环境变量覆写，便于离线/容器测试）
-# 参数: $1 协议族（4 或 6，默认优先 4 回退 6）
+# 参数: $1 协议族（auto | 4 | 6，默认优先 4 回退 6）
 # 输出: IP 地址
 get_public_ip() {
 	local family="${1:-auto}" ip=""
@@ -533,23 +552,23 @@ get_public_ip() {
 		return 0
 	fi
 
-	local curl_flag="-4"
-	[[ "$family" == "6" ]] && curl_flag="-6"
-
 	local url
 	if [[ "$family" == "4" || "$family" == "auto" ]]; then
 		if [[ -n "${PUBLIC_IPV4:-}" ]]; then
 			printf '%s\n' "$PUBLIC_IPV4"
 			return 0
 		fi
-		for url in "https://api4.ipify.org" "https://ifconfig.me/ip" "https://one.one.one.one/cdn-cgi/trace"; do
-			ip="$(curl -fsSL -4 --connect-timeout 3 --max-time 6 "$url" 2>/dev/null | awk -F= '/^ip=/{print $2; exit} /^[0-9.]+$/{print; exit}')"
-			if is_valid_ipv4 "$ip"; then
-				PUBLIC_IPV4="$ip"
-				printf '%s\n' "$ip"
-				return 0
-			fi
-		done
+		# 已探测过且确认无公网 IPv4 时直接跳过，避免在纯 IPv6 机器上反复等待超时
+		if [[ "${PUBLIC_IPV4_PROBED:-0}" != "1" ]]; then
+			for url in "https://api4.ipify.org" "https://ifconfig.me/ip" "https://one.one.one.one/cdn-cgi/trace"; do
+				ip="$(curl -fsSL -4 --connect-timeout 3 --max-time 6 "$url" 2>/dev/null | awk -F= '/^ip=/{print $2; exit} /^[0-9.]+$/{print; exit}')"
+				if is_valid_ipv4 "$ip"; then
+					PUBLIC_IPV4="$ip"
+					printf '%s\n' "$ip"
+					return 0
+				fi
+			done
+		fi
 		[[ "$family" == "4" ]] && return 1
 	fi
 
@@ -558,18 +577,21 @@ get_public_ip() {
 			printf '%s\n' "$PUBLIC_IPV6"
 			return 0
 		fi
-		for url in "https://api6.ipify.org" "https://one.one.one.one/cdn-cgi/trace"; do
-			ip="$(curl -fsSL -6 --connect-timeout 3 --max-time 6 "$url" 2>/dev/null | awk -F= '/^ip=/{print $2; exit} /^[0-9a-fA-F:]+$/{print; exit}')"
-			if is_valid_ipv6 "$ip"; then
-				PUBLIC_IPV6="$ip"
-				printf '%s\n' "$ip"
-				return 0
-			fi
-		done
+		if [[ "${PUBLIC_IPV6_PROBED:-0}" != "1" ]]; then
+			for url in "https://api6.ipify.org" "https://one.one.one.one/cdn-cgi/trace"; do
+				ip="$(curl -fsSL -6 --connect-timeout 3 --max-time 6 "$url" 2>/dev/null | awk -F= '/^ip=/{print $2; exit} /^[0-9a-fA-F:]+$/{print; exit}')"
+				if is_valid_ipv6 "$ip"; then
+					PUBLIC_IPV6="$ip"
+					printf '%s\n' "$ip"
+					return 0
+				fi
+			done
+		fi
+		[[ "$family" == "6" ]] && return 1
 	fi
 
 	# 无公网出口时的兜底（如隔离内网或离线容器）：回退到本机默认路由网卡 IP
-	if command -v ip >/dev/null 2>&1; then
+	if [[ "$family" != "6" ]] && command -v ip >/dev/null 2>&1; then
 		ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')"
 		if is_valid_ipv4 "$ip"; then
 			printf '%s\n' "$ip"
@@ -577,6 +599,123 @@ get_public_ip() {
 		fi
 	fi
 	return 1
+}
+
+# 在当前 shell 中预热公网 IP 缓存，避免后续通过 $(...) 子 shell 调用重复触发外网查询
+# 参数: $1 可选，协议族（auto | 4 | 6 | both，默认 auto）  $2 可选，传 force 强制刷新
+refresh_public_ip_cache() {
+	local family="${1:-auto}" force="${2:-}" ip=""
+	[[ -n "${XRAYCTL_PUBLIC_IP:-}" ]] && return 0
+
+	if [[ "$force" == "force" ]]; then
+		PUBLIC_IPV4=""
+		PUBLIC_IPV6=""
+		PUBLIC_IPV4_PROBED=0
+		PUBLIC_IPV6_PROBED=0
+	fi
+
+	if [[ "$family" == "4" || "$family" == "auto" || "$family" == "both" ]]; then
+		if [[ -z "${PUBLIC_IPV4:-}" && "${PUBLIC_IPV4_PROBED:-0}" != "1" ]]; then
+			ip="$(get_public_ip 4 2>/dev/null || true)"
+			PUBLIC_IPV4_PROBED=1
+			is_valid_ipv4 "$ip" && PUBLIC_IPV4="$ip"
+		fi
+	fi
+
+	if [[ "$family" == "6" || "$family" == "both" || ( "$family" == "auto" && -z "${PUBLIC_IPV4:-}" ) ]]; then
+		if [[ -z "${PUBLIC_IPV6:-}" && "${PUBLIC_IPV6_PROBED:-0}" != "1" ]]; then
+			ip="$(get_public_ip 6 2>/dev/null || true)"
+			PUBLIC_IPV6_PROBED=1
+			is_valid_ipv6 "$ip" && PUBLIC_IPV6="$ip"
+		fi
+	fi
+	return 0
+}
+
+# 读取对外连接地址偏好配置（支持 auto / ipv4 / ipv6 / custom）
+# 产出变量: PUBLIC_HOST_MODE, PUBLIC_HOST_CUSTOM
+public_host_load() {
+	PUBLIC_HOST_MODE="auto"
+	PUBLIC_HOST_CUSTOM=""
+	if [[ -f "${XRAY_HOST_STATE:-}" ]]; then
+		local k v
+		while IFS='=' read -r k v; do
+			case "$k" in
+			mode)
+				case "$v" in
+				auto | ipv4 | ipv6 | custom) PUBLIC_HOST_MODE="$v" ;;
+				esac
+				;;
+			custom)
+				PUBLIC_HOST_CUSTOM="$v"
+				;;
+			esac
+		done <"$XRAY_HOST_STATE"
+	fi
+	# custom 模式但值为空时安全回退 auto
+	if [[ "$PUBLIC_HOST_MODE" == "custom" && -z "$PUBLIC_HOST_CUSTOM" ]]; then
+		PUBLIC_HOST_MODE="auto"
+	fi
+}
+
+# 保存对外连接地址偏好配置
+# 参数: $1 mode(auto|ipv4|ipv6|custom)  $2 可选 custom 值（域名或 IP）
+# 返回: 0 成功 / 1 参数非法
+public_host_save() {
+	local mode="${1:-auto}" custom="${2:-}"
+	case "$mode" in
+	auto | ipv4 | ipv6)
+		custom=""
+		;;
+	custom)
+		if ! is_valid_domain "$custom" && ! is_valid_ipv4 "$custom" && ! is_valid_ipv6 "$custom"; then
+			log_err "无效的自定义连接地址: '${custom}'（请输入合法域名、IPv4 或 IPv6 地址）。"
+			return 1
+		fi
+		;;
+	*)
+		log_err "未知地址模式: ${mode}（支持: auto | ipv4 | ipv6 | custom）"
+		return 1
+		;;
+	esac
+
+	mkdir -p "$XRAY_STATE_DIR"
+	cat >"$XRAY_HOST_STATE" <<EOF
+mode=${mode}
+custom=${custom}
+EOF
+	PUBLIC_HOST_MODE="$mode"
+	PUBLIC_HOST_CUSTOM="$custom"
+	return 0
+}
+
+# 按当前偏好解析节点对外连接地址（XRAYCTL_PUBLIC_IP 环境变量具最高优先级）
+# 输出: 地址字符串（域名 / IPv4 / IPv6）
+public_host_resolve() {
+	if [[ -n "${XRAYCTL_PUBLIC_IP:-}" ]]; then
+		printf '%s\n' "$XRAYCTL_PUBLIC_IP"
+		return 0
+	fi
+
+	public_host_load
+	case "$PUBLIC_HOST_MODE" in
+	custom)
+		printf '%s\n' "$PUBLIC_HOST_CUSTOM"
+		return 0
+		;;
+	ipv4)
+		get_public_ip 4 2>/dev/null && return 0
+		return 1
+		;;
+	ipv6)
+		get_public_ip 6 2>/dev/null && return 0
+		return 1
+		;;
+	*)
+		get_public_ip auto 2>/dev/null && return 0
+		return 1
+		;;
+	esac
 }
 
 # 检查域名 DNS 解析是否指向本机公网 IP（不阻断 CDN 场景，仅清晰提示）

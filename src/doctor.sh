@@ -11,7 +11,7 @@ doctor_translate_errors() {
 	local matched=0
 
 	if grep -qi "address already in use" <<<"$log_text"; then
-		_doc_warn "排查建议: 检测到「端口被占用 (address already in use)」，请用 'xrayctl edit' 更换节点端口，或停用占用该端口的软件（如 Nginx/Apache）。"
+		_doc_warn "排查建议: 检测到「端口被占用 (address already in use)」，请用 'xr edit' 更换节点端口，或停用占用该端口的软件（如 Nginx/Apache）。"
 		matched=1
 	fi
 	if grep -qiE "permission denied|no such file" <<<"$log_text"; then
@@ -24,6 +24,23 @@ doctor_translate_errors() {
 	fi
 	if grep -qiE "time|expired|clock" <<<"$log_text"; then
 		_doc_warn "排查建议: 检测到「时间/证书过期」相关日志，请确认本机与客户端设备系统时间误差不超过 1 分钟。"
+		matched=1
+	fi
+	return "$((matched == 0))"
+}
+
+# 将 Caddy 常见证书/端口错误日志翻译为新手能看懂的中文提示
+# 参数: $1 Caddy 日志文本
+doctor_translate_caddy_errors() {
+	local log_text="$1"
+	local matched=0
+
+	if grep -qiE "address already in use|bind:.*(80|443)" <<<"$log_text"; then
+		_doc_warn "Caddy 排查建议: 80 或 443 端口被其他程序占用（如 REALITY / Nginx / Apache），请先释放 80/443 后重试。"
+		matched=1
+	fi
+	if grep -qiE "obtaining certificate|acme|challenge|tls-alpn-01|http-01|NXDOMAIN|no such host|timeout" <<<"$log_text"; then
+		_doc_warn "Caddy 排查建议: 自动签发 HTTPS 证书失败！请检查：① 域名 A/AAAA 记录已解析到本机 IP；② 若使用 Cloudflare 请先关闭小黄云（仅 DNS）；③ 如服务商启用了安全组/云防火墙，确认已放行 80/tcp 与 443/tcp。"
 		matched=1
 	fi
 	return "$((matched == 0))"
@@ -49,7 +66,7 @@ doctor_run() {
 		if svc_action is-active xray 2>/dev/null; then
 			_doc_ok "xray.service 运行正常"
 		else
-			_doc_fail "xray.service 未运行！可执行 'xrayctl restart' 并查看 'xrayctl logerr'。"
+			_doc_fail "xray.service 未运行！可执行 'xr restart' 并查看 'xr logerr'。"
 			((issues += 1))
 		fi
 
@@ -66,7 +83,7 @@ doctor_run() {
 			if svc_action is-active xray-porthop 2>/dev/null; then
 				_doc_ok "xray-porthop.service 已激活（Hysteria2 UDP 端口跳跃生效中）"
 			else
-				_doc_warn "检测到端口跳跃配置，但 xray-porthop.service 未激活，建议执行 'xrayctl firewall sync'。"
+				_doc_warn "检测到端口跳跃配置，但 xray-porthop.service 未激活，建议执行 'xr firewall sync'。"
 			fi
 		fi
 	else
@@ -78,13 +95,13 @@ doctor_run() {
 	if [[ -f "${XRAY_ASSET_DIR}/geoip.dat" && -f "${XRAY_ASSET_DIR}/geosite.dat" ]]; then
 		_doc_ok "Geo 路由规则库存在 (${XRAY_ASSET_DIR})"
 	else
-		_doc_warn "缺少 geoip.dat 或 geosite.dat，可执行 'xrayctl update geo' 补齐。"
+		_doc_warn "缺少 geoip.dat 或 geosite.dat，可执行 'xr update geo' 补齐。"
 	fi
 
 	local node_cnt
 	node_cnt="$(count_nodes)"
 	if ((node_cnt == 0)); then
-		_doc_warn "当前尚未配置任何节点（${XRAY_CONFD_DIR} 为空），请运行 'xrayctl add' 添加。"
+		_doc_warn "当前尚未配置任何节点（${XRAY_CONFD_DIR} 为空），请运行 'xr add' 添加。"
 	elif xray_test_config "$XRAY_BASE_CONFIG" "$XRAY_CONFD_DIR" >/dev/null 2>&1; then
 		_doc_ok "Xray 全量配置语法校验通过（共 ${node_cnt} 个节点）"
 	else
@@ -119,8 +136,8 @@ doctor_run() {
 	printf '\n%b4. 防火墙与端口放行状态%b\n' "$BOLD" "$NC"
 	firewall_print_summary
 
-	# 5. REALITY 伪装目标 TLS 1.3 连通性检测
-	local has_reality=0 sni
+	# 5. REALITY 伪装目标与 Caddy TLS 域名检测
+	local has_reality=0 has_tls=0 sni tls_dom
 	while IFS= read -r tag; do
 		[[ -n "$tag" ]] || continue
 		cfg="${XRAY_CONFD_DIR}/${tag}.json"
@@ -135,13 +152,56 @@ doctor_run() {
 			elif probe_reality_target "$sni"; then
 				_doc_ok "节点 ${tag} 目标 ${sni}:443 支持 TLS 1.3 且本机可达"
 			else
-				_doc_warn "节点 ${tag} 目标 ${sni}:443 探测失败或不支持 TLS 1.3，建议用 'xrayctl edit ${tag}' 更换本机房低延迟目标域名。"
+				_doc_warn "节点 ${tag} 目标 ${sni}:443 探测失败或不支持 TLS 1.3，建议用 'xr edit ${tag}' 更换本机房低延迟目标域名。"
+			fi
+		fi
+
+		if [[ "$(node_detect_type "$tag")" == "vless-xhttp-tls" ]]; then
+			tls_dom="$(jq -r '.inbounds[0].streamSettings.xhttpSettings.host // empty' "$cfg" 2>/dev/null || true)"
+			if ((has_tls == 0)); then
+				printf '\n%b5b. Caddy 自动证书与 80/443 端口核对%b\n' "$BOLD" "$NC"
+				has_tls=1
+				if [[ -z "${XRAYCTL_PREFIX:-}" ]]; then
+					local p80_owner p443_owner
+					p80_owner="$(port_owner_desc 80 tcp || true)"
+					p443_owner="$(port_owner_desc 443 tcp || true)"
+					if [[ "$p443_owner" == "caddy" ]]; then
+						_doc_ok "公网 443/tcp 由 caddy 正常监听"
+					elif [[ -n "$p443_owner" ]]; then
+						_doc_fail "公网 443/tcp 当前被非 Caddy 进程 (${p443_owner}) 占用，Caddy 无法提供 HTTPS 证书！"
+						((issues += 1))
+					else
+						_doc_warn "公网 443/tcp 暂未检测到监听，请确认 caddy.service 已正常启动。"
+					fi
+					if [[ -n "$p80_owner" && "$p80_owner" != "caddy" ]]; then
+						_doc_warn "公网 80/tcp 当前被 (${p80_owner}) 占用，可能影响 Caddy 自动签发/续期证书。"
+					fi
+				fi
+			fi
+			if [[ -n "$tls_dom" ]]; then
+				if [[ -n "${XRAYCTL_OFFLINE:-}" || -n "${XRAYCTL_PREFIX:-}" ]]; then
+					_doc_ok "节点 ${tag} 域名 ${tls_dom}（离线/沙箱跳过 DNS 解析检查）"
+				elif check_domain_dns "$tls_dom" >/dev/null 2>&1; then
+					_doc_ok "节点 ${tag} 域名 ${tls_dom} DNS 已解析到本机公网 IP"
+				else
+					_doc_warn "节点 ${tag} 域名 ${tls_dom} 当前未直接解析到本机 IP（若使用 Cloudflare 首次签发证书请先关闭小黄云）。"
+				fi
 			fi
 		fi
 	done < <(list_node_tags)
 
-	# 6. 系统时间同步检查
-	printf '\n%b6. 系统时间与基础环境%b\n' "$BOLD" "$NC"
+	if ((has_tls == 1)) && [[ -z "${XRAYCTL_PREFIX:-}" ]] && command -v journalctl >/dev/null 2>&1; then
+		local caddy_logs
+		caddy_logs="$(journalctl -u caddy -n 15 --no-pager -o cat 2>/dev/null | grep -iE 'error|fail|unable|denied|timeout|already in use' || true)"
+		if [[ -n "$caddy_logs" ]]; then
+			_doc_warn "检测到最近 Caddy 异常日志片段："
+			printf '%s\n' "$caddy_logs" | tail -n 5 | sed 's/^/    /'
+			doctor_translate_caddy_errors "$caddy_logs" || true
+		fi
+	fi
+
+	# 6. 系统时间、日志策略与对外地址环境
+	printf '\n%b6. 系统时间、日志与对外地址%b\n' "$BOLD" "$NC"
 	printf '  当前系统时间: %s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')"
 	if command -v timedatectl >/dev/null 2>&1; then
 		if timedatectl show -p NTPSynchronized --value 2>/dev/null | grep -qi "yes"; then
@@ -150,6 +210,20 @@ doctor_run() {
 			_doc_warn "系统未开启 NTP 时间同步，若误差超过 90 秒可能导致连接失败（可执行 timedatectl set-ntp true）。"
 		fi
 	fi
+
+	logging_load_state
+	if [[ "$LOG_ACCESS_ENABLED" == "1" ]]; then
+		_doc_warn "访问日志 (access.log) 当前已开启；排错结束后建议执行 'xr log off' 关闭以防长期占满磁盘。"
+	else
+		_doc_ok "访问日志默认关闭（仅保留 error.log，防止小盘 VPS 磁盘爆满；排错可临时运行 'xr log on'）"
+	fi
+
+	public_host_load
+	local resolved_host="未知"
+	if [[ -z "${XRAYCTL_OFFLINE:-}" || -n "${XRAYCTL_PUBLIC_IP:-}" || "$PUBLIC_HOST_MODE" == "custom" ]]; then
+		resolved_host="$(public_host_resolve 2>/dev/null || echo "未知")"
+	fi
+	printf '  对外连接地址模式: %b%s%b (当前解析: %s)\n' "$CYAN" "$PUBLIC_HOST_MODE" "$NC" "$resolved_host"
 
 	# 7. 错误日志摘要
 	printf '\n%b7. 最近错误日志摘要%b\n' "$BOLD" "$NC"
@@ -164,7 +238,10 @@ doctor_run() {
 
 	print_line
 	if ((issues == 0)); then
-		log_ok "体检完成：未发现阻塞性异常。若客户端仍连不上，请重点核对云服务商网页后台的「安全组 / 防火墙」是否已放行上方端口。"
+		log_ok "体检完成：未发现阻塞性异常。"
+		printf '  %b若客户端仍连不上，请按顺序做 2 步外部排查:%b\n' "$GRAY" "$NC"
+		printf '    1) 若使用带安全组/云防火墙的云厂商（AWS / 阿里云 / 腾讯云 / Oracle 等），确认网页后台已放行上方端口（搬瓦工 / DMIT / Vultr 等默认全放行 VPS 可跳过）；\n'
+		printf '    2) 在本地电脑或在线 TCP 端口检测工具（如 ping.pe / itdog.cn）测试 %s 对应端口是否可达（若国外通、国内不通则可能 IP 或端口受限）。\n' "$resolved_host"
 	else
 		log_warn "体检完成：共发现 ${issues} 项异常，请按上方红色 [异常] 提示逐项排查。"
 	fi

@@ -45,12 +45,14 @@ _select_node_tag() {
 
 # 交互式选择端口（检查格式与本机/已有配置冲突，给出清晰原因）
 # 参数: $1 提示词  $2 默认端口  $3 协议(tcp|udp|both)  $4 是否允许自动跳过交互(0/1)
+#       $5 可选，允许保持不变的原端口（修改已有节点端口时传入）  $6 可选，排除不计冲突的节点 tag
+# 输出: 选中的端口号（用户输入 0 取消时返回 1）
 _resolve_port() {
-	local label="$1" default_port="$2" proto="${3:-tcp}" auto="${4:-0}"
+	local label="$1" default_port="$2" proto="${3:-tcp}" auto="${4:-0}" allow_port="${5:-}" exclude_tag="${6:-}"
 	local port="$default_port" owner
 
 	if ((auto == 1)); then
-		if is_valid_port "$port" && ! is_port_in_use "$port" "$proto" && ! is_port_configured "$port"; then
+		if is_valid_port "$port" && { [[ -n "$allow_port" && "$port" == "$allow_port" ]] || { ! is_port_in_use "$port" "$proto" && ! is_port_configured "$port" "$exclude_tag"; }; }; then
 			printf '%s\n' "$port"
 			return 0
 		fi
@@ -59,29 +61,43 @@ _resolve_port() {
 	fi
 
 	while true; do
-		if is_port_in_use "$port" "$proto"; then
-			owner="$(port_owner_desc "$port" "$proto")"
-			log_warn "默认端口 ${port}/${proto} 已被进程 (${owner:-未知}) 占用。" >&2
-			default_port="$(pick_random_port)"
-		elif is_port_configured "$port"; then
-			log_warn "端口 ${port} 已被现有 Xray 节点占用。" >&2
-			default_port="$(pick_random_port)"
+		if [[ -z "$allow_port" || "$port" != "$allow_port" ]]; then
+			if is_port_in_use "$port" "$proto"; then
+				owner="$(port_owner_desc "$port" "$proto")"
+				log_warn "默认端口 ${port}/${proto} 已被进程 (${owner:-未知}) 占用，已自动推荐高位空闲端口。" >&2
+				default_port="$(pick_random_port)"
+				port="$default_port"
+			elif is_port_configured "$port" "$exclude_tag"; then
+				log_warn "端口 ${port} 已被现有 Xray 节点占用，已自动推荐高位空闲端口。" >&2
+				default_port="$(pick_random_port)"
+				port="$default_port"
+			fi
 		fi
 
 		port="$(prompt_input "$label" "$default_port")"
+		if [[ -n "$allow_port" && "$port" == "0" ]]; then
+			return 1
+		fi
 		if ! is_valid_port "$port"; then
 			log_warn "端口号必须是 1-65535 之间的整数，请重新输入。" >&2
+			port="$default_port"
 			continue
+		fi
+		if [[ -n "$allow_port" && "$port" == "$allow_port" ]]; then
+			printf '%s\n' "$port"
+			return 0
 		fi
 		if is_port_in_use "$port" "$proto"; then
 			owner="$(port_owner_desc "$port" "$proto")"
 			log_warn "端口 ${port}/${proto} 正被 (${owner:-未知进程}) 占用，请换一个端口或先停止该服务。" >&2
 			default_port="$(pick_random_port)"
+			port="$default_port"
 			continue
 		fi
-		if is_port_configured "$port"; then
+		if is_port_configured "$port" "$exclude_tag"; then
 			log_warn "端口 ${port} 已被现有 Xray 节点使用，请选择其他端口。" >&2
 			default_port="$(pick_random_port)"
+			port="$default_port"
 			continue
 		fi
 		printf '%s\n' "$port"
@@ -96,7 +112,7 @@ _apply_runtime_changes() {
 	firewall_sync "$quiet" || true
 	if [[ -z "${XRAYCTL_PREFIX:-}" ]] && command -v systemctl >/dev/null 2>&1; then
 		if ! svc_action restart xray; then
-			log_err "重启 xray.service 失败，请执行 'xrayctl doctor' 排查。"
+			log_err "重启 xray.service 失败，请执行 'xr doctor' 排查。"
 			return 1
 		fi
 	fi
@@ -189,15 +205,11 @@ cmd_add() {
 			if ((opt_auto == 1)); then
 				sni="$default_sni"
 			else
-				printf '%b提示%b: REALITY 会借用目标网站的真实 TLS 证书，建议选择同机房低延迟且支持 TLS 1.3 的网站。\n' "$GRAY" "$NC"
+				printf '%b提示%b: REALITY 会借用目标网站的真实 TLS 证书，直接回车使用已实测可用的默认域名即可。\n' "$GRAY" "$NC"
 				sni="$(prompt_input "REALITY 伪装目标域名 (SNI)" "$default_sni")"
 			fi
 		fi
 		is_valid_domain "$sni" || { log_err "无效域名: ${sni}"; return 1; }
-
-		if ((opt_auto == 0)) && [[ -z "$opt_fp" ]]; then
-			fp="$(prompt_input "uTLS 浏览器指纹 (chrome/firefox/safari/edge/randomized)" "chrome")"
-		fi
 
 		local uuid sid
 		uuid="$(gen_uuid)"
@@ -212,6 +224,9 @@ cmd_add() {
 			--arg fp "$fp" \
 			'{type:$type, public_key:$pbk, fingerprint:$fp}')"
 		write_node_atomic "$tag" "$inbound_json" "$meta_json" || return 1
+		if [[ "$port" != "443" ]]; then
+			log_info "提示: 当前 REALITY 节点监听 ${port}/tcp（非默认 443）；若服务商启用了安全组/云防火墙（如 AWS/阿里云/腾讯云/Oracle），请同步放行 ${port}/tcp（默认全放行的 VPS 可忽略）。"
+		fi
 		;;
 
 	vless-xhttp-reality)
@@ -270,10 +285,33 @@ cmd_add() {
 		is_valid_domain "$domain" || { log_err "域名格式无效: ${domain}"; return 1; }
 		[[ -z "${XRAYCTL_OFFLINE:-}" ]] && check_domain_dns "$domain" || true
 
-		# 提示检查 443 端口冲突（若已有直听 443 的 REALITY 节点，Caddy 无法同时占用 443/tcp）
-		if is_port_configured "443"; then
-			log_warn "检测到现有 Xray 节点已占用 443 端口，Caddy 自动申请/提供 HTTPS 证书需要 80 与 443 端口。"
-			log_warn "建议先将 443 端口的 REALITY 节点改为其他高位端口（xrayctl edit），以免 Caddy 启动冲突。"
+		# 检查 443 端口冲突（若已有直听 443 的 Xray 节点，Caddy 无法同时占用 443/tcp，主动引导一键迁移避免留下坏节点）
+		local conflict_tag=""
+		if conflict_tag="$(find_node_by_port "443" 2>/dev/null)"; then
+			log_warn "检测到现有 Xray 节点 '${conflict_tag}' 已占用 443 端口，而 Caddy 自动申请 HTTPS 证书必须独占 443/tcp。"
+			if ((opt_auto == 1)); then
+				log_err "443 端口被节点 '${conflict_tag}' 占用，请先执行 'xr edit ${conflict_tag}' 更换端口或删除该节点后再添加 VLESS-XHTTP-TLS。"
+				return 1
+			fi
+			local new_alt_port
+			new_alt_port="$(pick_random_port)"
+			if prompt_confirm "是否自动将冲突节点 '${conflict_tag}' 迁移至高位空闲端口 ${new_alt_port} 以释放 443？" "y"; then
+				local c_cfg="${XRAY_CONFD_DIR}/${conflict_tag}.json"
+				local c_meta="${XRAY_META_DIR}/${conflict_tag}.json"
+				local c_inbound c_meta_json
+				c_inbound="$(jq --argjson p "$new_alt_port" '.inbounds[0].port = $p' "$c_cfg")"
+				if [[ -f "$c_meta" ]]; then
+					c_meta_json="$(cat "$c_meta")"
+				else
+					c_meta_json="$(jq -nc --arg t "$(node_detect_type "$conflict_tag")" '{type:$t}')"
+				fi
+				write_node_atomic "$conflict_tag" "$c_inbound" "$c_meta_json" || return 1
+				_apply_runtime_changes quiet || true
+				log_ok "已将节点 '${conflict_tag}' 迁移至端口 ${new_alt_port}/tcp（请记得更新该节点的客户端端口；如服务商启用了安全组/云防火墙，请同步放行 ${new_alt_port}/tcp）。"
+			else
+				log_info "已取消添加 VLESS-XHTTP-TLS（你也可先手动运行 'xr edit ${conflict_tag}' 修改其端口后再重试）。"
+				return 1
+			fi
 		fi
 
 		if [[ -z "$path" ]]; then
@@ -319,7 +357,7 @@ cmd_add() {
 			remove_node_files "$tag"
 			return 1
 		fi
-		caddy_apply || log_warn "Caddy 启动或重载返回异常，请使用 'xrayctl doctor' 检查 80/443 端口与域名解析。"
+		caddy_apply || log_warn "Caddy 启动或重载返回异常，请使用 'xr doctor' 检查 80/443 端口与域名解析。"
 		;;
 
 	hysteria2)
@@ -360,7 +398,7 @@ cmd_add() {
 				fi
 			fi
 			if [[ -z "$hop" ]]; then
-				if prompt_confirm "是否启用 UDP 端口跳跃（推荐，可有效缓解运营商 UDP QoS）？" "y"; then
+				if prompt_confirm "是否启用 UDP 端口跳跃（可缓解运营商 UDP 限速；如服务商启用了安全组/云防火墙需同步放行对应 UDP 端口段，不想折腾可先选 N）？" "y"; then
 					hop="$(prompt_input "端口跳跃范围（格式: 起始-结束）" "20000-50000")"
 				fi
 			fi
@@ -540,7 +578,11 @@ cmd_edit() {
 	fi
 
 	print_header "修改节点: ${tag} (${ntype})"
-	printf '  1. 修改监听端口\n'
+	if [[ "$ntype" == "vless-xhttp-tls" ]]; then
+		printf '  1. 修改内部监听端口（公网固定由 Caddy 443 入口提供）\n'
+	else
+		printf '  1. 修改监听端口\n'
+	fi
 	case "$ntype" in
 	vless-reality)
 		printf '  2. 重置 UUID\n'
@@ -585,12 +627,20 @@ cmd_edit() {
 	op="$(prompt_input "请选择要修改的项目" "0")"
 	[[ "$op" == "0" ]] && return 0
 
+	local edited_user=""
 	case "$op" in
 	1)
 		local cur_port new_port check_proto="tcp"
 		cur_port="$(jq -r '.inbounds[0].port' <<<"$inbound_json")"
 		[[ "$ntype" == "hysteria2" ]] && check_proto="udp"
-		new_port="$(_resolve_port "新的监听端口 (当前 ${cur_port})" "$cur_port" "$check_proto" 0)"
+		if ! new_port="$(_resolve_port "新的监听端口 (当前 ${cur_port}，输入 0 取消)" "$cur_port" "$check_proto" 0 "$cur_port" "$tag")"; then
+			log_info "已取消修改端口。"
+			return 0
+		fi
+		if [[ "$new_port" == "$cur_port" ]]; then
+			log_info "监听端口保持 ${cur_port} 未变更。"
+			return 0
+		fi
 		inbound_json="$(jq --argjson p "$new_port" '.inbounds[0].port = $p' <<<"$inbound_json")"
 		if [[ "$ntype" == "hysteria2" ]]; then
 			local cur_hop
@@ -608,17 +658,27 @@ cmd_edit() {
 		fi
 		;;
 	2)
+		local target_idx=0 target_uname=""
+		if proto_supports_multi_user "$ntype"; then
+			local cur_ucnt
+			cur_ucnt="$(node_user_count "$tag")"
+			if ((cur_ucnt > 1)); then
+				edited_user="$(_select_node_user "$tag" "")" || return 1
+				target_idx="$(node_resolve_user_index "$tag" "$edited_user")" || return 1
+				target_uname="$(node_user_name_by_index "$tag" "$target_idx")"
+			fi
+		fi
 		case "$ntype" in
 		vless-reality | vless-xhttp-reality | vless-xhttp-tls | vmess-tcp)
 			local new_uuid
 			new_uuid="$(gen_uuid)"
-			inbound_json="$(jq --arg u "$new_uuid" '.inbounds[0].settings.clients[0].id = $u' <<<"$inbound_json")"
-			log_info "已生成新 UUID: ${new_uuid}"
+			inbound_json="$(jq --argjson i "$target_idx" --arg u "$new_uuid" '.inbounds[0].settings.clients[$i].id = $u' <<<"$inbound_json")"
+			log_info "已为用户 ${target_uname:-default} 生成新 UUID: ${new_uuid}"
 			;;
 		hysteria2)
 			local new_pw
-			new_pw="$(prompt_input "新的认证密码" "$(gen_random_alnum 20)")"
-			inbound_json="$(jq --arg p "$new_pw" '.inbounds[0].settings.clients[0].auth = $p' <<<"$inbound_json")"
+			new_pw="$(prompt_input "新的认证密码${target_uname:+ (用户 ${target_uname})}" "$(gen_random_alnum 20)")"
+			inbound_json="$(jq --argjson i "$target_idx" --arg p "$new_pw" '.inbounds[0].settings.clients[$i].auth = $p' <<<"$inbound_json")"
 			;;
 		ss2022)
 			local method new_pw
@@ -629,9 +689,10 @@ cmd_edit() {
 			;;
 		socks5 | http)
 			local new_u new_p
-			new_u="$(prompt_input "新的用户名" "$(jq -r '.inbounds[0].settings.accounts[0].user' <<<"$inbound_json")")"
+			new_u="$(prompt_input "新的用户名" "$(jq -r --argjson i "$target_idx" '.inbounds[0].settings.accounts[$i].user' <<<"$inbound_json")")"
 			new_p="$(prompt_input "新的密码" "$(gen_random_alnum 16)")"
-			inbound_json="$(jq --arg u "$new_u" --arg p "$new_p" '.inbounds[0].settings.accounts[0] = {user:$u, pass:$p}' <<<"$inbound_json")"
+			inbound_json="$(jq --argjson i "$target_idx" --arg u "$new_u" --arg p "$new_p" '.inbounds[0].settings.accounts[$i] = {user:$u, pass:$p}' <<<"$inbound_json")"
+			edited_user="$new_u"
 			;;
 		dokodemo)
 			local new_addr new_tport
@@ -738,7 +799,7 @@ cmd_edit() {
 	write_node_atomic "$tag" "$inbound_json" "$meta_json" || return 1
 	_apply_runtime_changes || true
 	log_ok "节点 ${tag} 修改成功！"
-	node_print_info "$tag"
+	node_print_info "$tag" "" "$edited_user"
 }
 
 # 交互式选择节点内的某个用户（单用户自动返回，多用户展示列表）
@@ -1012,7 +1073,7 @@ cmd_update() {
 		print_header "更新管理"
 		printf '  1. 更新 Xray-core 内核\n'
 		printf '  2. 更新 GeoIP / GeoSite 路由数据\n'
-		printf '  3. 更新 xrayctl 管理脚本\n'
+		printf '  3. 更新 xr 管理脚本\n'
 		printf '  4. 更新 Caddy（若已安装）\n'
 		printf '  0. 返回\n'
 		local sel
@@ -1055,7 +1116,7 @@ cmd_update() {
 				return 1
 			}
 			chmod +x "${XRAYCTL_DIR}/xrayctl.sh" "${XRAYCTL_DIR}/install.sh"
-			log_ok "管理脚本已更新至 ${remote_ver:-最新版本}。"
+			log_ok "管理脚本已更新至 ${remote_ver:-最新版本}（如在交互菜单中，请退出后重新执行 xr 加载新版本）。"
 		else
 			log_info "正在从 GitHub 下载最新版管理脚本..."
 			local tmpdir zip_url
@@ -1077,7 +1138,7 @@ cmd_update() {
 			cp -Rf "${extracted}"/* "$XRAYCTL_DIR/"
 			chmod +x "${XRAYCTL_DIR}/xrayctl.sh" "${XRAYCTL_DIR}/install.sh"
 			rm -rf "$tmpdir"
-			log_ok "管理脚本已更新完成。"
+			log_ok "管理脚本已更新完成（如在交互菜单中，请退出后重新执行 xr 加载新版本）。"
 		fi
 		;;
 	caddy)
@@ -1095,6 +1156,164 @@ cmd_update() {
 	esac
 }
 
+# 管理访问日志开关或查看最近访问日志（默认关闭防止撑爆小盘 VPS）
+# 参数: $1 可选（status | on | off，省略时查看最近日志或提示开启方式）
+cmd_log() {
+	local action="${1:-}"
+	logging_load_state
+
+	case "$action" in
+	status)
+		printf 'access_log=%s\n' "$LOG_ACCESS_ENABLED"
+		return 0
+		;;
+	on | 1)
+		logging_save_state 1
+		write_base_config || return 1
+		svc_action restart xray >/dev/null 2>&1 || true
+		log_ok "访问日志已开启 (${XRAY_ACCESS_LOG})；排错完成后建议执行 'xr log off' 关闭以节省磁盘空间。"
+		return 0
+		;;
+	off | 0)
+		logging_save_state 0
+		write_base_config || return 1
+		svc_action restart xray >/dev/null 2>&1 || true
+		log_ok "访问日志已关闭（仅保留 error.log）。"
+		return 0
+		;;
+	"")
+		if [[ "$LOG_ACCESS_ENABLED" != "1" ]]; then
+			log_info "访问日志当前默认关闭（防止长期运行占满小盘 VPS 磁盘）。"
+			log_info "如需临时开启排错，请运行: xr log on"
+			return 0
+		fi
+		if [[ -s "$XRAY_ACCESS_LOG" ]]; then
+			tail -n 50 "$XRAY_ACCESS_LOG"
+		else
+			log_info "访问日志已开启，但目前暂无访问记录 (${XRAY_ACCESS_LOG})。"
+		fi
+		return 0
+		;;
+	*)
+		log_err "未知参数: ${action}（用法: xr log [status|on|off]）"
+		return 1
+		;;
+	esac
+}
+
+# 批量导出全部节点与多用户分享链接
+# 参数: 可选 --base64 / -b 输出 Base64 订阅内容
+cmd_export() {
+	local fmt="plain"
+	while (($# > 0)); do
+		case "$1" in
+		--base64 | -b | base64) fmt="base64"; shift ;;
+		*) log_err "未知参数: $1（支持: --base64）"; return 1 ;;
+		esac
+	done
+	nodes_export_urls "$fmt"
+}
+
+# 查看或切换节点对外连接地址（auto / ipv4 / ipv6 / 自定义域名或中转 IP）
+# 参数: $1 可选（status | auto | ipv4 | ipv6 | <域名或IP>，留空进入交互菜单）
+cmd_host() {
+	local action="${1:-}"
+	public_host_load
+
+	if [[ -z "$action" ]]; then
+		local cur_resolved
+		cur_resolved="$(public_host_resolve 2>/dev/null || echo "未知")"
+		print_header "对外连接地址设置（影响所有非域名节点的分享链接）"
+		printf '  当前模式: %b%s%b | 当前生效地址: %b%s%b\n' "$CYAN" "$PUBLIC_HOST_MODE" "$NC" "$GREEN" "$cur_resolved" "$NC"
+		print_line
+		printf '  1. 自动探测（默认：优先 IPv4，无 IPv4 时回退 IPv6）\n'
+		printf '  2. 强制使用本机公网 IPv4\n'
+		printf '  3. 强制使用本机公网 IPv6（适合双栈 VPS 走 IPv6 连接）\n'
+		printf '  4. 自定义域名或中转入口 IP（如 my.example.com）\n'
+		printf '  0. 返回\n'
+		local sel
+		sel="$(prompt_input "请选择 (0-4)" "0")"
+		case "$sel" in
+		1) action="auto" ;;
+		2) action="ipv4" ;;
+		3) action="ipv6" ;;
+		4)
+			local custom_val
+			custom_val="$(prompt_input "请输入自定义域名或 IP 地址" "$PUBLIC_HOST_CUSTOM")"
+			[[ -z "$custom_val" ]] && return 0
+			action="$custom_val"
+			;;
+		*) return 0 ;;
+		esac
+	fi
+
+	case "$action" in
+	status)
+		local cur_resolved
+		cur_resolved="$(public_host_resolve 2>/dev/null || echo "未知")"
+		printf 'mode=%s\ncustom=%s\nresolved=%s\n' "$PUBLIC_HOST_MODE" "$PUBLIC_HOST_CUSTOM" "$cur_resolved"
+		return 0
+		;;
+	auto | ipv4 | ipv6)
+		public_host_save "$action" || return 1
+		;;
+	*)
+		public_host_save "custom" "$action" || return 1
+		;;
+	esac
+
+	# 切换模式后刷新当前会话公网 IP 缓存
+	case "$PUBLIC_HOST_MODE" in
+	ipv4) refresh_public_ip_cache 4 ;;
+	ipv6) refresh_public_ip_cache 6 ;;
+	auto) refresh_public_ip_cache auto ;;
+	esac
+
+	local now_host
+	now_host="$(public_host_resolve 2>/dev/null || echo "暂无法自动探测")"
+	log_ok "对外连接地址已更新为模式 [${PUBLIC_HOST_MODE}]，当前生效地址: ${now_host}"
+}
+
+# 一键备份全部节点配置、证书、状态文件与 Caddy 站点
+# 参数: $1 可选输出归档路径
+cmd_backup() {
+	local out_path="${1:-}" saved=""
+	saved="$(config_backup "$out_path")" || return 1
+	log_ok "配置已备份至: ${saved}"
+	printf '  %b提示%b: 换机或重装系统后，将此文件复制到新服务器并执行: xr restore %s\n' "$GRAY" "$NC" "$saved"
+}
+
+# 一键从备份归档恢复配置（经 xray run -test 预校验，失败不破坏现网）
+# 参数: $1 归档文件路径  [--yes]
+# shellcheck disable=SC2120
+cmd_restore() {
+	local archive="" force=0
+	while (($# > 0)); do
+		case "$1" in
+		-y | --yes) force=1; shift ;;
+		*) archive="$1"; shift ;;
+		esac
+	done
+
+	if [[ -z "$archive" ]]; then
+		archive="$(prompt_input "请输入备份文件路径（.tar.gz）" "")"
+		[[ -z "$archive" ]] && return 0
+	fi
+	if [[ ! -f "$archive" ]]; then
+		log_err "备份文件不存在: ${archive}"
+		return 1
+	fi
+
+	if ((force == 0)); then
+		log_warn "恢复操作将覆盖当前 ${XRAY_CONF_DIR} 下的所有节点配置与状态（已内建校验回滚保护）。"
+		prompt_confirm "确定从 '${archive}' 恢复配置吗？" "n" || return 0
+	fi
+
+	config_restore "$archive" || return 1
+	_apply_runtime_changes || true
+	log_ok "配置已成功恢复并重新生效！可使用 'xr list' 或 'xr info' 查看节点。"
+}
+
 # 彻底卸载 Xray、管理脚本、防火墙规则与端口跳跃规则（可选一并卸载 Caddy）
 # 参数: --yes 跳过确认  --keep-caddy 保留 Caddy
 # shellcheck disable=SC2120
@@ -1109,7 +1328,7 @@ cmd_uninstall() {
 	done
 
 	if ((force == 0)); then
-		log_warn "即将彻底卸载 Xray-core、所有节点配置、日志、防火墙放行规则及 xrayctl 管理脚本。"
+		log_warn "即将彻底卸载 Xray-core、所有节点配置、日志、防火墙放行规则及 xr 管理脚本。"
 		prompt_confirm "确定继续卸载吗？" "n" || return 0
 	fi
 
@@ -1129,40 +1348,49 @@ cmd_uninstall() {
 
 	rm -f "$XRAY_BIN" "$XRAYCTL_BIN" "$XRAYCTL_SHORT_BIN"
 	rm -rf "$XRAY_ASSET_DIR" "$XRAY_CONF_DIR" "$XRAY_LOG_DIR" "$XRAYCTL_DIR"
-	log_ok "Xray 及 xrayctl 已彻底卸载干净。"
+	log_ok "Xray 及 xr 管理脚本已彻底卸载干净。"
 }
 
 # 交互式主菜单（无参数运行 xrayctl / xr 时展示）
 main_menu() {
+	# 在主循环外预热一次公网 IP 缓存，避免每次返回主菜单重复发起外网查询造成卡顿
+	public_host_load
+	case "$PUBLIC_HOST_MODE" in
+	ipv4) refresh_public_ip_cache 4 ;;
+	ipv6) refresh_public_ip_cache 6 ;;
+	auto) refresh_public_ip_cache auto ;;
+	esac
+
 	while true; do
-		local ver node_cnt pub_ip xray_badge caddy_line=""
+		local ver node_cnt pub_host xray_badge caddy_line=""
 		ver="$("$XRAY_BIN" version 2>/dev/null | head -n1 | awk '{print $1, $2}' || echo "未安装")"
 		node_cnt="$(count_nodes)"
-		pub_ip="$(get_public_ip auto 2>/dev/null || echo "未知")"
+		pub_host="$(public_host_resolve 2>/dev/null || echo "未知")"
 		xray_badge="$(svc_status_badge xray)"
 		if caddy_is_installed; then
 			caddy_line=" | Caddy: $(svc_status_badge caddy)"
 		fi
 
-		printf '\n%b%b================ Xray 管理菜单 (xrayctl %s) ================%b\n' "$BOLD" "$CYAN" "${XRAYCTL_VERSION:-v1.0.0}" "$NC"
-		printf '  内核: %b%s%b | 状态: %b%b | 节点数: %b%s%b | IP: %s\n' \
-			"$GREEN" "$ver" "$NC" "$xray_badge" "$caddy_line" "$YELLOW" "$node_cnt" "$NC" "$pub_ip"
+		printf '\n%b%b================ Xray 管理菜单 (xr %s) ================%b\n' "$BOLD" "$CYAN" "${XRAYCTL_VERSION:-v1.0.0}" "$NC"
+		printf '  内核: %b%s%b | 状态: %b%b | 节点数: %b%s%b | 地址: %s\n' \
+			"$GREEN" "$ver" "$NC" "$xray_badge" "$caddy_line" "$YELLOW" "$node_cnt" "$NC" "$pub_host"
 		print_line
 		printf '  1. 查看节点详情 / 分享链接 / 二维码\n'
 		printf '  2. 添加新节点（抗封锁 / 内网协议）\n'
 		printf '  3. 修改已有节点 / 管理多用户\n'
 		printf '  4. 删除节点\n'
+		printf '  5. 批量导出全部节点链接（明文 / Base64）\n'
 		print_line
-		printf '  5. 服务管理（启动 / 停止 / 重启 / 查看日志）\n'
-		printf '  6. 网络与安全（防火墙 / BBR 加速 / 路由规则）\n'
-		printf '  7. 一键体检与排错 (doctor)\n'
-		printf '  8. 更新（Xray 内核 / Geo 规则 / 脚本 / Caddy）\n'
-		printf '  9. 卸载 Xray\n'
+		printf '  6. 服务与日志管理（启停 / 重启 / 错误与访问日志）\n'
+		printf '  7. 网络与安全（防火墙 / BBR / 路由规则 / 对外地址）\n'
+		printf '  8. 一键体检与排错 (doctor)\n'
+		printf '  9. 更新与备份（更新组件 / 备份与恢复配置）\n'
+		printf ' 10. 卸载 Xray\n'
 		printf '  0. 退出\n'
 		print_line
 
 		local choice
-		choice="$(prompt_input "请输入操作编号 (0-9)" "0")"
+		choice="$(prompt_input "请输入操作编号 (0-10)" "0")"
 		case "$choice" in
 		1)
 			local tag uref=""
@@ -1186,41 +1414,80 @@ main_menu() {
 			pause
 			;;
 		5)
-			print_header "服务管理"
-			printf '  1. 启动 Xray\n  2. 停止 Xray\n  3. 重启 Xray\n  4. 查看运行状态\n  5. 查看实时错误日志 (Ctrl+C 退出)\n  6. 查看访问日志末尾 30 行\n  0. 返回\n'
+			print_header "批量导出全部节点链接"
+			printf '  1. 逐行明文输出（全选复制，粘贴进 v2rayN / v2rayNG 批量导入）\n'
+			printf '  2. Base64 订阅格式输出\n'
+			printf '  0. 返回\n'
+			local ec
+			ec="$(prompt_input "请选择 (0-2)" "1")"
+			case "$ec" in
+			1) print_line; cmd_export; print_line ;;
+			2) print_line; cmd_export --base64; print_line ;;
+			esac
+			pause
+			;;
+		6)
+			logging_load_state
+			local acc_badge
+			acc_badge="$([[ "$LOG_ACCESS_ENABLED" == "1" ]] && printf '%b已开启%b' "$YELLOW" "$NC" || printf '%b已关闭%b' "$GRAY" "$NC")"
+			print_header "服务与日志管理"
+			printf '  1. 启动 Xray\n  2. 停止 Xray\n  3. 重启 Xray\n  4. 查看运行状态\n'
+			printf '  5. 查看实时错误日志 (Ctrl+C 退出)\n'
+			printf '  6. 查看访问日志末尾 50 行\n'
+			printf '  7. 切换访问日志开关（当前: %b，默认关闭防占满磁盘）\n' "$acc_badge"
+			printf '  0. 返回\n'
 			local sc
-			sc="$(prompt_input "请选择 (0-6)" "0")"
+			sc="$(prompt_input "请选择 (0-7)" "0")"
 			case "$sc" in
 			1) svc_action start xray && log_ok "Xray 已启动。" ;;
 			2) svc_action stop xray && log_ok "Xray 已停止。" ;;
 			3) svc_action restart xray && log_ok "Xray 已重启。" ;;
 			4) svc_action status xray || true ;;
 			5) [[ -f "$XRAY_ERROR_LOG" ]] && tail -n 30 -f "$XRAY_ERROR_LOG" || log_info "暂无错误日志文件。" ;;
-			6) [[ -f "$XRAY_ACCESS_LOG" ]] && tail -n 30 "$XRAY_ACCESS_LOG" || log_info "暂无访问日志文件。" ;;
-			esac
-			pause
-			;;
-		6)
-			print_header "网络与安全设置"
-			printf '  1. 查看防火墙状态并同步放行规则\n  2. 开启 TCP BBR 加速\n  3. 路由规则开关（防 SSRF / 禁 BT / 禁广告）\n  0. 返回\n'
-			local nc
-			nc="$(prompt_input "请选择 (0-3)" "0")"
-			case "$nc" in
-			1) firewall_sync; firewall_print_summary ;;
-			2) cmd_bbr ;;
-			3) cmd_routing ;;
+			6) cmd_log ;;
+			7)
+				if [[ "$LOG_ACCESS_ENABLED" == "1" ]]; then
+					cmd_log off
+				else
+					cmd_log on
+				fi
+				;;
 			esac
 			pause
 			;;
 		7)
-			doctor_run || true
+			print_header "网络与安全设置"
+			printf '  1. 查看防火墙状态并同步放行规则\n  2. 开启 TCP BBR 加速\n  3. 路由规则开关（防 SSRF / 禁 BT / 禁广告）\n  4. 设置对外连接地址（IPv4 / IPv6 / 自定义域名或中转 IP）\n  0. 返回\n'
+			local nc
+			nc="$(prompt_input "请选择 (0-4)" "0")"
+			case "$nc" in
+			1) firewall_sync; firewall_print_summary ;;
+			2) cmd_bbr ;;
+			3) cmd_routing ;;
+			4) cmd_host ;;
+			esac
 			pause
 			;;
 		8)
-			cmd_update
+			doctor_run || true
 			pause
 			;;
 		9)
+			print_header "更新与配置备份"
+			printf '  1. 更新组件（Xray 内核 / Geo 规则 / 脚本 / Caddy）\n'
+			printf '  2. 一键备份全部配置 (.tar.gz)\n'
+			printf '  3. 从备份文件恢复配置\n'
+			printf '  0. 返回\n'
+			local uc
+			uc="$(prompt_input "请选择 (0-3)" "0")"
+			case "$uc" in
+			1) cmd_update ;;
+			2) cmd_backup ;;
+			3) cmd_restore ;;
+			esac
+			pause
+			;;
+		10)
 			cmd_uninstall && exit 0
 			pause
 			;;
@@ -1228,7 +1495,7 @@ main_menu() {
 			exit 0
 			;;
 		*)
-			log_warn "无效选项，请输入 0-9。"
+			log_warn "无效选项，请输入 0-10。"
 			;;
 		esac
 	done

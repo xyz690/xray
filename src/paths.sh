@@ -26,6 +26,8 @@ xrayctl_init_paths() {
 	XRAY_PORTHOP_STATE="${XRAY_STATE_DIR}/porthop.rules"
 	XRAY_PORTHOP_SCRIPT="${XRAY_STATE_DIR}/apply-porthop.sh"
 	XRAY_ROUTING_STATE="${XRAY_STATE_DIR}/routing.conf"
+	XRAY_LOG_STATE="${XRAY_STATE_DIR}/logging.conf"
+	XRAY_HOST_STATE="${XRAY_STATE_DIR}/public_host.conf"
 	XRAY_META_DIR="${XRAY_STATE_DIR}/nodes"
 
 	# 管理脚本自身安装路径（不覆盖官方 /usr/local/bin/xray）

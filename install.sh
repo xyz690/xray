@@ -35,7 +35,7 @@ OPT_SKIP_NODE=0
 
 show_usage() {
 	cat <<'EOF'
-Xray 一键安装脚本 (xrayctl)
+Xray 一键安装脚本 (xr)
 
 用法:
   bash install.sh [选项]
@@ -49,7 +49,7 @@ Xray 一键安装脚本 (xrayctl)
   --proxy <url>             通过代理下载（如 http://127.0.0.1:7890）
   --port <port>             初始节点监听端口（默认 443）
   --sni <domain>            初始 REALITY 伪装目标域名
-  --skip-node               仅安装 Xray 内核与 xrayctl，不自动创建初始节点
+  --skip-node               仅安装 Xray 内核与 xr 管理命令，不自动创建初始节点
   -h, --help                显示此帮助信息
 EOF
 }
@@ -111,7 +111,7 @@ deploy_scripts() {
 			[[ -n "$OPT_PROXY" ]] && curl_args+=(-x "$OPT_PROXY")
 			curl "${curl_args[@]}" "$zip_url" || {
 				rm -rf "$tmp_zip"
-				_err "下载管理脚本失败: ${zip_url}"
+				_err "下载管理脚本失败: ${zip_url}（如为纯 IPv6 或受限网络机器，可加参数 --proxy http://代理地址:端口 重试）"
 			}
 			unzip -qo "${tmp_zip}/repo.zip" -d "${tmp_zip}/out"
 			local extracted
@@ -131,7 +131,7 @@ deploy_scripts() {
 	mkdir -p "$(dirname "$BIN_LINK")"
 	ln -sf "${INSTALL_DIR}/xrayctl.sh" "$BIN_LINK"
 	ln -sf "${INSTALL_DIR}/xrayctl.sh" "$SHORT_LINK"
-	_ok "管理命令已就绪: xrayctl（短命令: xr）"
+	_ok "管理命令已就绪: xr（完整命令: xrayctl）"
 }
 
 main() {
@@ -141,7 +141,7 @@ main() {
 		_err "请使用 root 用户运行安装脚本（可执行 sudo -i 后重试）。"
 	fi
 
-	printf '\n%b%b================ Xray 一键安装向导 (xrayctl) ================%b\n' "$BOLD" "$CYAN" "$NC"
+	printf '\n%b%b================ Xray 一键安装向导 (xr) ================%b\n' "$BOLD" "$CYAN" "$NC"
 	printf '  默认方案: VLESS + XTLS-Vision + REALITY（抗封锁主力，无需域名与证书）\n'
 	printf '  安装布局: /usr/local/bin/xray + /usr/local/etc/xray（官方标准目录）\n\n'
 
@@ -213,10 +213,12 @@ main() {
 	firewall_print_summary
 	print_line
 	printf '%b常用快捷命令:%b\n' "$BOLD" "$NC"
-	printf '  %bxrayctl%b (或 %bxr%b)         打开中文交互管理菜单\n' "$GREEN" "$NC" "$GREEN" "$NC"
-	printf '  %bxrayctl info%b             随时查看节点参数与二维码\n' "$GREEN" "$NC"
-	printf '  %bxrayctl add%b              添加 XHTTP / Hysteria2 / SS-2022 等更多节点\n' "$GREEN" "$NC"
-	printf '  %bxrayctl doctor%b           连不上时一键体检排查原因\n\n' "$GREEN" "$NC"
+	printf '  %bxr%b (兼容 %bxrayctl%b)   打开中文交互管理菜单\n' "$GREEN" "$NC" "$GREEN" "$NC"
+	printf '  %bxr info%b              随时查看节点参数与二维码\n' "$GREEN" "$NC"
+	printf '  %bxr export%b            批量导出全部节点链接（便于一次性粘贴导入）\n' "$GREEN" "$NC"
+	printf '  %bxr user%b              单节点多用户管理（共享端口，给多设备/亲友独立分配）\n' "$GREEN" "$NC"
+	printf '  %bxr add%b               添加 XHTTP / Hysteria2 / SS-2022 等更多节点\n' "$GREEN" "$NC"
+	printf '  %bxr doctor%b            连不上时一键体检排查原因\n\n' "$GREEN" "$NC"
 }
 
 main "$@"

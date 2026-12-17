@@ -121,7 +121,7 @@ install_xray_core() {
 		fi
 		if ! _download_file "$url" "$zip_file"; then
 			rm -rf "$tmpdir"
-			log_err "下载 Xray-core 失败: ${url}"
+			log_err "下载 Xray-core 失败: ${url}（如为纯 IPv6 或访问 GitHub 受限环境，可设置环境变量 XRAYCTL_PROXY 或使用 --proxy 参数）"
 			return 1
 		fi
 	fi
@@ -196,7 +196,7 @@ install_caddy_bin() {
 	log_info "正在按需下载 Caddy (v${ver_num}, ${CADDY_ARCH})..."
 	if ! _download_file "$url" "${tmpdir}/caddy.tar.gz"; then
 		rm -rf "$tmpdir"
-		log_err "下载 Caddy 失败: ${url}"
+		log_err "下载 Caddy 失败: ${url}（如访问 GitHub 受限，可设置环境变量 XRAYCTL_PROXY 后重试）"
 		return 1
 	fi
 
