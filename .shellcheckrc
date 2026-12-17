@@ -1,0 +1,4 @@
+shell=bash
+external-sources=true
+# 允许在模块化源文件中定义供其他模块使用的全局变量与函数
+disable=SC1090,SC1091,SC2034,SC2154

@@ -1,0 +1,482 @@
+# 通用日志、环境探测、参数校验与随机数工具库（被 source 时无副作用）
+
+# 终端颜色定义
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+GRAY='\033[0;90m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+# 输出普通信息
+log_info() { printf '%b[信息]%b %s\n' "$CYAN" "$NC" "$*"; }
+# 输出成功信息
+log_ok() { printf '%b[成功]%b %s\n' "$GREEN" "$NC" "$*"; }
+# 输出警告信息
+log_warn() { printf '%b[警告]%b %s\n' "$YELLOW" "$NC" "$*" >&2; }
+# 输出错误信息
+log_err() { printf '%b[错误]%b %s\n' "$RED" "$NC" "$*" >&2; }
+
+# 输出错误并退出
+# 参数: $1 错误描述
+die() {
+	log_err "$*"
+	exit 1
+}
+
+# 打印分隔线
+print_line() {
+	printf '%b----------------------------------------------------------%b\n' "$GRAY" "$NC"
+}
+
+# 打印带标题的区块头
+# 参数: $1 标题文字
+print_header() {
+	printf '\n%b%b================ %s ================%b\n' "$BOLD" "$CYAN" "$1" "$NC"
+}
+
+# 读取用户输入（支持默认值）
+# 参数: $1 提示文案  $2 默认值（可空）
+# 输出: 用户输入值或默认值
+prompt_input() {
+	local prompt="$1" default="${2:-}" answer=""
+	if [[ -n "$default" ]]; then
+		printf '%s [%b%s%b]: ' "$prompt" "$GREEN" "$default" "$NC" >&2
+	else
+		printf '%s: ' "$prompt" >&2
+	fi
+	if ! IFS= read -r answer; then
+		answer=""
+	fi
+	answer="${answer#"${answer%%[![:space:]]*}"}"
+	answer="${answer%"${answer##*[![:space:]]}"}"
+	if [[ -z "$answer" ]]; then
+		printf '%s' "$default"
+	else
+		printf '%s' "$answer"
+	fi
+}
+
+# 确认提示（Y/n 或 y/N）
+# 参数: $1 提示文案  $2 默认值（y 或 n，默认 y）
+# 返回: 0 确认 / 1 取消
+prompt_confirm() {
+	local prompt="$1" default="${2:-y}" hint="Y/n" answer=""
+	[[ "$default" == "n" || "$default" == "N" ]] && hint="y/N"
+	printf '%s [%s]: ' "$prompt" "$hint" >&2
+	if ! IFS= read -r answer; then
+		answer=""
+	fi
+	answer="${answer:-$default}"
+	case "$answer" in
+	[yY] | [yY][eE][sS]) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+# 交互暂停，便于用户阅读输出
+pause() {
+	if [[ -t 0 ]]; then
+		printf '\n%b按回车键继续...%b' "$GRAY" "$NC" >&2
+		IFS= read -r _ || true
+	fi
+}
+
+# 校验当前是否为 root 用户
+# 返回: 0 是 root / 1 非 root
+require_root() {
+	if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+		log_err "请使用 root 用户运行此脚本（可执行 sudo -i 后重试）。"
+		return 1
+	fi
+}
+
+# 探测 CPU 架构并设置各组件对应架构名
+# 产出变量: XRAY_ARCH, CADDY_ARCH, JQ_ARCH
+# 返回: 0 支持 / 1 不支持
+detect_arch() {
+	local machine="${1:-$(uname -m)}"
+	case "$machine" in
+	x86_64 | amd64)
+		XRAY_ARCH="64"
+		CADDY_ARCH="amd64"
+		JQ_ARCH="amd64"
+		;;
+	aarch64 | arm64 | armv8*)
+		XRAY_ARCH="arm64-v8a"
+		CADDY_ARCH="arm64"
+		JQ_ARCH="arm64"
+		;;
+	*)
+		log_err "暂不支持当前 CPU 架构: ${machine}（仅支持 64 位 x86_64 / arm64）。"
+		return 1
+		;;
+	esac
+}
+
+# 探测 Linux 发行版与包管理器（支持 Debian 11+ / Ubuntu 20.04+ / RHEL 8+）
+# 参数: $1 可选，os-release 文件路径（测试用，默认 /etc/os-release）
+# 产出变量: OS_ID, OS_VERSION_ID, OS_NAME, OS_FAMILY, PKG_MGR
+# 返回: 0 支持 / 1 不支持
+detect_os() {
+	local os_release="${1:-/etc/os-release}"
+	if [[ ! -r "$os_release" ]]; then
+		log_err "无法读取 ${os_release}，无法识别当前系统发行版。"
+		return 1
+	fi
+
+	# 仅解析需要的字段，避免直接 source 未知脚本污染全局环境
+	OS_ID="$(awk -F= '/^ID=/{gsub(/"/, "", $2); print $2; exit}' "$os_release")"
+	OS_VERSION_ID="$(awk -F= '/^VERSION_ID=/{gsub(/"/, "", $2); print $2; exit}' "$os_release")"
+	OS_NAME="$(awk -F= '/^PRETTY_NAME=/{gsub(/"/, "", $2); print $2; exit}' "$os_release")"
+	[[ -z "$OS_NAME" ]] && OS_NAME="${OS_ID} ${OS_VERSION_ID}"
+
+	local major="${OS_VERSION_ID%%.*}"
+	[[ "$major" =~ ^[0-9]+$ ]] || major=0
+
+	case "$OS_ID" in
+	debian)
+		if ((major > 0 && major < 11)); then
+			log_err "当前系统为 ${OS_NAME}，请升级至 Debian 11 及以上版本。"
+			return 1
+		fi
+		OS_FAMILY="debian"
+		PKG_MGR="apt-get"
+		;;
+	ubuntu)
+		if ((major > 0 && major < 20)); then
+			log_err "当前系统为 ${OS_NAME}，请升级至 Ubuntu 20.04 及以上版本。"
+			return 1
+		fi
+		OS_FAMILY="debian"
+		PKG_MGR="apt-get"
+		;;
+	rocky | almalinux | centos | rhel | ol | fedora)
+		if [[ "$OS_ID" != "fedora" ]] && ((major > 0 && major < 8)); then
+			log_err "当前系统为 ${OS_NAME}，已停止维护，请使用 RHEL 系 8/9+ 或 Debian 12+。"
+			return 1
+		fi
+		OS_FAMILY="rhel"
+		if command -v dnf >/dev/null 2>&1; then
+			PKG_MGR="dnf"
+		else
+			PKG_MGR="yum"
+		fi
+		;;
+	*)
+		log_err "当前系统 (${OS_NAME}) 不在官方支持列表内（支持 Debian 11+ / Ubuntu 20.04+ / Rocky / Alma / CentOS Stream 8+ / Fedora）。"
+		return 1
+		;;
+	esac
+}
+
+# 检查 systemd 是否可用
+# 返回: 0 可用 / 1 不可用
+require_systemd() {
+	if ! command -v systemctl >/dev/null 2>&1; then
+		log_err "当前系统未安装 systemd（缺少 systemctl），无法托管服务。"
+		return 1
+	fi
+}
+
+# 校验端口号是否合法（1-65535 纯整数）
+# 参数: $1 端口号
+# 返回: 0 合法 / 1 非法
+is_valid_port() {
+	local port="${1:-}"
+	[[ "$port" =~ ^[0-9]+$ ]] || return 1
+	((port >= 1 && port <= 65535))
+}
+
+# 校验端口范围（start-end，且 start < end）
+# 参数: $1 端口范围字符串
+# 返回: 0 合法 / 1 非法
+is_valid_port_range() {
+	local range="${1:-}"
+	[[ "$range" =~ ^([0-9]+)-([0-9]+)$ ]] || return 1
+	local start="${BASH_REMATCH[1]}" end="${BASH_REMATCH[2]}"
+	is_valid_port "$start" && is_valid_port "$end" && ((start < end))
+}
+
+# 校验域名格式（至少包含一个点，不允许协议头与空格）
+# 参数: $1 域名
+# 返回: 0 合法 / 1 非法
+is_valid_domain() {
+	local domain="${1:-}"
+	[[ -n "$domain" && ${#domain} -le 253 ]] || return 1
+	[[ "$domain" =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$ ]]
+}
+
+# 校验 IPv4 地址
+# 参数: $1 IP 字符串
+is_valid_ipv4() {
+	local ip="${1:-}"
+	[[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+	local o1 o2 o3 o4
+	IFS='.' read -r o1 o2 o3 o4 <<<"$ip"
+	((o1 <= 255 && o2 <= 255 && o3 <= 255 && o4 <= 255))
+}
+
+# 粗略校验 IPv6 地址（含冒号且仅含合法字符）
+# 参数: $1 IP 字符串
+is_valid_ipv6() {
+	local ip="${1:-}"
+	[[ "$ip" == *:* && "$ip" =~ ^[0-9a-fA-F:]+$ ]]
+}
+
+# 格式化主机名用于 URL（IPv6 自动加方括号）
+# 参数: $1 主机/IP
+format_host_for_url() {
+	local host="$1"
+	if [[ "$host" == *:* && "$host" != \[*\] ]]; then
+		printf '[%s]' "$host"
+	else
+		printf '%s' "$host"
+	fi
+}
+
+# 清洗节点名称（仅保留字母、数字、下划线和连字符）
+# 参数: $1 原始名称
+sanitize_tag() {
+	local raw="$1"
+	printf '%s' "$raw" | tr -cs 'A-Za-z0-9_-' '-' | sed 's/^-*//;s/-*$//'
+}
+
+# URL 百分号编码（优先使用 jq @uri，无 jq 时回退纯 bash）
+# 参数: $1 原始字符串
+url_encode() {
+	local input="$1"
+	if command -v jq >/dev/null 2>&1; then
+		jq -rn --arg s "$input" '$s|@uri'
+		return 0
+	fi
+	local i ch out=""
+	local LC_ALL=C
+	for ((i = 0; i < ${#input}; i++)); do
+		ch="${input:i:1}"
+		case "$ch" in
+		[a-zA-Z0-9.~_-]) out+="$ch" ;;
+		*) printf -v ch '%%%02X' "'$ch"; out+="$ch" ;;
+		esac
+	done
+	printf '%s' "$out"
+}
+
+# 检查本机端口是否已被进程占用
+# 参数: $1 端口号  $2 协议（tcp | udp | both，默认 tcp）
+# 返回: 0 已被占用 / 1 空闲
+is_port_in_use() {
+	local port="$1" proto="${2:-tcp}" flags=""
+	case "$proto" in
+	tcp) flags="-tlnH" ;;
+	udp) flags="-ulnH" ;;
+	both) flags="-tulnH" ;;
+	*) flags="-tlnH" ;;
+	esac
+
+	if command -v ss >/dev/null 2>&1; then
+		ss "$flags" 2>/dev/null | awk -v p=":$port" '$4 ~ (p "$") || $5 ~ (p "$") {found=1; exit} END{exit !found}'
+		return $?
+	fi
+	return 1
+}
+
+# 返回占用指定端口的进程名称（便于向新手清晰提示冲突来源）
+# 参数: $1 端口号  $2 协议（tcp | udp，默认 tcp）
+port_owner_desc() {
+	local port="$1" proto="${2:-tcp}" flags="-tlnpH"
+	[[ "$proto" == "udp" ]] && flags="-ulnpH"
+	if command -v ss >/dev/null 2>&1; then
+		ss "$flags" 2>/dev/null | awk -v p=":$port" '
+			$4 ~ (p "$") || $5 ~ (p "$") {
+				if (match($0, /users:\(\("([^"]+)"/, m)) { print m[1]; exit }
+				print "未知进程"; exit
+			}'
+	fi
+}
+
+# 检查端口是否已被 conf.d 中已有节点配置占用
+# 参数: $1 端口号
+# 返回: 0 已配置 / 1 未配置
+is_port_configured() {
+	local port="$1" f p
+	[[ -d "${XRAY_CONFD_DIR:-}" ]] || return 1
+	for f in "$XRAY_CONFD_DIR"/*.json; do
+		[[ -f "$f" ]] || continue
+		p="$(jq -r '.inbounds[0].port // empty' "$f" 2>/dev/null || true)"
+		if [[ "$p" == "$port" ]]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+# 选择一个未被本机监听也未被 Xray 配置占用的随机高位端口
+# 参数: $1 最小端口（默认 10000） $2 最大端口（默认 55000）
+pick_random_port() {
+	local min="${1:-10000}" max="${2:-55000}" i port
+	for ((i = 0; i < 60; i++)); do
+		port="$(shuf -i "${min}-${max}" -n 1 2>/dev/null || echo $((min + RANDOM % (max - min + 1))))"
+		if ! is_port_in_use "$port" both && ! is_port_configured "$port"; then
+			printf '%s\n' "$port"
+			return 0
+		fi
+	done
+	printf '%s\n' "$min"
+}
+
+# 生成 UUIDv4
+gen_uuid() {
+	if [[ -x "${XRAY_BIN:-}" ]]; then
+		"$XRAY_BIN" uuid 2>/dev/null && return 0
+	fi
+	if [[ -r /proc/sys/kernel/random/uuid ]]; then
+		cat /proc/sys/kernel/random/uuid
+		return 0
+	fi
+	openssl rand -hex 16 | sed -E 's/(.{8})(.{4})(.{4})(.{4})(.{12})/\1-\2-\3-\4-\5/'
+}
+
+# 生成指定字节数的随机十六进制字符串
+# 参数: $1 字节数（默认 4，对应 8 位十六进制）
+gen_random_hex() {
+	local bytes="${1:-4}"
+	if command -v openssl >/dev/null 2>&1; then
+		openssl rand -hex "$bytes"
+	else
+		od -An -N "$bytes" -tx1 /dev/urandom | tr -d ' \n'
+		printf '\n'
+	fi
+}
+
+# 生成指定字节数的随机 Base64 字符串（用于 SS-2022 密钥）
+# 参数: $1 字节数（16 或 32）
+gen_random_b64() {
+	local bytes="${1:-16}"
+	if command -v openssl >/dev/null 2>&1; then
+		openssl rand -base64 "$bytes" | tr -d '\n'
+		printf '\n'
+	else
+		head -c "$bytes" /dev/urandom | base64 | tr -d '\n'
+		printf '\n'
+	fi
+}
+
+# 生成指定长度的随机字母数字字符串（用于路径、密码、用户名）
+# 参数: $1 长度（默认 16）
+gen_random_alnum() {
+	local len="${1:-16}"
+	LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "$len"
+	printf '\n'
+}
+
+# 解析 `xray x25519` 输出，同时兼容 Xray v26+ 新格式与旧版格式：
+#   v26+: PrivateKey: xxx / Password (PublicKey): yyy
+#   v25 : PrivateKey: xxx / Password: yyy
+#   旧版: Private key: xxx / Public key: yyy
+# 参数: $1 命令原始输出文本
+# 产出变量: X25519_PRIVATE_KEY, X25519_PUBLIC_KEY
+# 返回: 0 成功 / 1 解析失败
+parse_x25519_output() {
+	local raw="$1"
+	X25519_PRIVATE_KEY="$(printf '%s\n' "$raw" | awk -F': *' '
+		tolower($1) ~ /^private[[:space:]]*key$/ { gsub(/[[:space:]]+/, "", $2); print $2; exit }
+	')"
+	X25519_PUBLIC_KEY="$(printf '%s\n' "$raw" | awk -F': *' '
+		tolower($1) ~ /^(public[[:space:]]*key|password([[:space:]]*\(publickey\))?)$/ { gsub(/[[:space:]]+/, "", $2); print $2; exit }
+	')"
+	[[ -n "$X25519_PRIVATE_KEY" && -n "$X25519_PUBLIC_KEY" ]]
+}
+
+# 调用 xray x25519 生成密钥对
+# 产出变量: X25519_PRIVATE_KEY, X25519_PUBLIC_KEY
+gen_x25519_keypair() {
+	local raw
+	if [[ ! -x "${XRAY_BIN:-}" ]]; then
+		log_err "未找到可执行文件 ${XRAY_BIN}，无法生成 REALITY 密钥对。"
+		return 1
+	fi
+	raw="$("$XRAY_BIN" x25519 2>/dev/null)" || return 1
+	parse_x25519_output "$raw"
+}
+
+# 获取服务器公网 IP（支持 XRAYCTL_PUBLIC_IP 环境变量覆写，便于离线/容器测试）
+# 参数: $1 协议族（4 或 6，默认优先 4 回退 6）
+# 输出: IP 地址
+get_public_ip() {
+	local family="${1:-auto}" ip=""
+
+	if [[ -n "${XRAYCTL_PUBLIC_IP:-}" ]]; then
+		printf '%s\n' "$XRAYCTL_PUBLIC_IP"
+		return 0
+	fi
+
+	local curl_flag="-4"
+	[[ "$family" == "6" ]] && curl_flag="-6"
+
+	local url
+	if [[ "$family" == "4" || "$family" == "auto" ]]; then
+		if [[ -n "${PUBLIC_IPV4:-}" ]]; then
+			printf '%s\n' "$PUBLIC_IPV4"
+			return 0
+		fi
+		for url in "https://api4.ipify.org" "https://ifconfig.me/ip" "https://one.one.one.one/cdn-cgi/trace"; do
+			ip="$(curl -fsSL -4 --connect-timeout 3 --max-time 6 "$url" 2>/dev/null | awk -F= '/^ip=/{print $2; exit} /^[0-9.]+$/{print; exit}')"
+			if is_valid_ipv4 "$ip"; then
+				PUBLIC_IPV4="$ip"
+				printf '%s\n' "$ip"
+				return 0
+			fi
+		done
+		[[ "$family" == "4" ]] && return 1
+	fi
+
+	if [[ "$family" == "6" || "$family" == "auto" ]]; then
+		if [[ -n "${PUBLIC_IPV6:-}" ]]; then
+			printf '%s\n' "$PUBLIC_IPV6"
+			return 0
+		fi
+		for url in "https://api6.ipify.org" "https://one.one.one.one/cdn-cgi/trace"; do
+			ip="$(curl -fsSL -6 --connect-timeout 3 --max-time 6 "$url" 2>/dev/null | awk -F= '/^ip=/{print $2; exit} /^[0-9a-fA-F:]+$/{print; exit}')"
+			if is_valid_ipv6 "$ip"; then
+				PUBLIC_IPV6="$ip"
+				printf '%s\n' "$ip"
+				return 0
+			fi
+		done
+	fi
+
+	# 无公网出口时的兜底（如隔离内网或离线容器）：回退到本机默认路由网卡 IP
+	if command -v ip >/dev/null 2>&1; then
+		ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')"
+		if is_valid_ipv4 "$ip"; then
+			printf '%s\n' "$ip"
+			return 0
+		fi
+	fi
+	return 1
+}
+
+# 检查域名 DNS 解析是否指向本机公网 IP（不阻断 CDN 场景，仅清晰提示）
+# 参数: $1 域名
+# 返回: 0 匹配本机 IP / 1 不匹配或解析失败
+check_domain_dns() {
+	local domain="$1" server_ip resolved=""
+	server_ip="$(get_public_ip 4 2>/dev/null || get_public_ip 6 2>/dev/null || true)"
+	if command -v getent >/dev/null 2>&1; then
+		resolved="$(getent ahosts "$domain" 2>/dev/null | awk '{print $1}' | sort -u)"
+	fi
+	if [[ -z "$resolved" ]]; then
+		log_warn "暂未解析到域名 ${domain} 的 DNS 记录。请确认已在域名服务商处添加 A/AAAA 记录。"
+		return 1
+	fi
+	if [[ -n "$server_ip" ]] && printf '%s\n' "$resolved" | grep -Fxq "$server_ip"; then
+		log_ok "域名 ${domain} 已正确解析到本机 IP (${server_ip})。"
+		return 0
+	fi
+	log_warn "域名 ${domain} 当前解析为 $(printf '%s' "$resolved" | tr '\n' ' ')，与本机 IP (${server_ip:-未知}) 不一致。"
+	log_warn "如使用 Caddy 自动申请证书，请先关闭 Cloudflare 小黄云（改为仅 DNS）待签发完成后再开启。"
+	return 1
+}
