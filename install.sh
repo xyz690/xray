@@ -163,7 +163,7 @@ main() {
 	# 阶段 2: 部署脚本源码并加载公共库
 	deploy_scripts
 
-	for _mod in paths.sh common.sh download.sh systemd.sh config.sh protocols.sh caddy.sh porthop.sh firewall.sh users.sh link.sh doctor.sh ui.sh; do
+	for _mod in paths.sh common.sh download.sh systemd.sh config.sh protocols.sh caddy.sh porthop.sh firewall.sh users.sh link.sh traffic.sh doctor.sh ui.sh; do
 		# shellcheck source=/dev/null
 		source "${INSTALL_DIR}/src/${_mod}"
 	done
@@ -213,7 +213,7 @@ main() {
 	firewall_print_summary
 	print_line
 	printf '%b常用快捷命令:%b\n' "$BOLD" "$NC"
-	printf '  %bxr%b (兼容 %bxrayctl%b)   打开中文交互管理菜单\n' "$GREEN" "$NC" "$GREEN" "$NC"
+	printf '  %bxr%b (完整命令 %bxrayctl%b)   打开中文交互管理菜单\n' "$GREEN" "$NC" "$GREEN" "$NC"
 	printf '  %bxr info%b              随时查看节点参数与二维码\n' "$GREEN" "$NC"
 	printf '  %bxr export%b            批量导出全部节点链接（便于一次性粘贴导入）\n' "$GREEN" "$NC"
 	printf '  %bxr user%b              单节点多用户管理（共享端口，给多设备/亲友独立分配）\n' "$GREEN" "$NC"

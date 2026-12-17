@@ -20,7 +20,7 @@ _resolve_script_dir() {
 SCRIPT_DIR="$(_resolve_script_dir)"
 
 # 按依赖顺序加载无副作用模块库
-for _mod in paths.sh common.sh download.sh systemd.sh config.sh protocols.sh caddy.sh porthop.sh firewall.sh users.sh link.sh doctor.sh ui.sh; do
+for _mod in paths.sh common.sh download.sh systemd.sh config.sh protocols.sh caddy.sh porthop.sh firewall.sh users.sh link.sh traffic.sh doctor.sh ui.sh; do
 	# shellcheck source=/dev/null
 	source "${SCRIPT_DIR}/src/${_mod}"
 done
@@ -48,6 +48,7 @@ Xray 管理工具 (xr ${XRAYCTL_VERSION})
   xr test                   校验当前 Xray 全量配置语法
   xr log [status|on|off]    查看访问日志或切换开关（默认关闭防占满磁盘）
   xr logerr                 查看错误日志
+  xr traffic [show|on|off|reset|watch|status]  实时流量监控（默认关闭，按需开启）
   xr host [status|auto|ipv4|ipv6|<域名或IP>]  设置节点对外连接地址
   xr firewall [status|sync] 查看或同步本地防火墙端口放行规则
   xr routing [status|private|bt|ad] [on|off]  管理安全路由规则
@@ -144,6 +145,9 @@ main() {
 		;;
 	logerr)
 		[[ -f "$XRAY_ERROR_LOG" ]] && tail -n 50 "$XRAY_ERROR_LOG" || log_info "暂无错误日志。"
+		;;
+	traffic | stats | stat)
+		cmd_traffic "$@"
 		;;
 	host)
 		cmd_host "$@"

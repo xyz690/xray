@@ -81,6 +81,7 @@ xr del [tag]        # 删除节点并自动回收端口与规则
 xr doctor           # 一键体检与中文排错助手（连不上时首选）
 xr host [auto|ipv4|ipv6|<域名或IP>]     # 设置对外连接地址（双栈 IPv6 / 中转域名）
 xr log [status|on|off]                 # 查看或切换访问日志（默认关闭防占满磁盘）
+xr traffic [on|off|reset|watch|status] # 实时流量监控（按节点/出站/用户统计，默认关闭）
 xr firewall status  # 查看本地防火墙状态与对外需放行端口
 xr routing          # 切换私有 IP 防护 / 屏蔽 BT / 屏蔽广告
 xr bbr              # 一键开启 TCP BBR 加速

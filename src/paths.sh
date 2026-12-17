@@ -27,6 +27,7 @@ xrayctl_init_paths() {
 	XRAY_PORTHOP_SCRIPT="${XRAY_STATE_DIR}/apply-porthop.sh"
 	XRAY_ROUTING_STATE="${XRAY_STATE_DIR}/routing.conf"
 	XRAY_LOG_STATE="${XRAY_STATE_DIR}/logging.conf"
+	XRAY_TRAFFIC_STATE="${XRAY_STATE_DIR}/traffic.conf"
 	XRAY_HOST_STATE="${XRAY_STATE_DIR}/public_host.conf"
 	XRAY_META_DIR="${XRAY_STATE_DIR}/nodes"
 

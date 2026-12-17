@@ -53,11 +53,50 @@ EOF
 	LOG_ACCESS_ENABLED="${1:-0}"
 }
 
+# 读取流量监控开关与本地 gRPC API 端口状态（默认关闭以保持零额外开销）
+# 产出变量: TRAFFIC_ENABLED (0=关闭 / 1=开启), TRAFFIC_API_PORT (默认 10085)
+traffic_load_state() {
+	TRAFFIC_ENABLED=0
+	TRAFFIC_API_PORT=10085
+	if [[ -f "${XRAY_TRAFFIC_STATE:-}" ]]; then
+		local k v
+		while IFS='=' read -r k v; do
+			case "$k" in
+			enabled) [[ "$v" == "0" || "$v" == "1" ]] && TRAFFIC_ENABLED="$v" ;;
+			api_port)
+				if [[ "$v" =~ ^[0-9]+$ ]] && ((v >= 1 && v <= 65535)); then
+					TRAFFIC_API_PORT="$v"
+				fi
+				;;
+			esac
+		done <"$XRAY_TRAFFIC_STATE"
+	fi
+}
+
+# 保存流量监控开关与本地 API 端口状态
+# 参数: $1 enabled(0/1)  $2 可选 api_port（默认沿用当前值或 10085）
+traffic_save_state() {
+	local enabled="${1:-0}"
+	local port="${2:-${TRAFFIC_API_PORT:-10085}}"
+	[[ "$enabled" == "1" ]] || enabled=0
+	if ! [[ "$port" =~ ^[0-9]+$ ]] || ((port < 1 || port > 65535)); then
+		port=10085
+	fi
+	mkdir -p "$XRAY_STATE_DIR"
+	cat >"$XRAY_TRAFFIC_STATE" <<EOF
+enabled=${enabled}
+api_port=${port}
+EOF
+	TRAFFIC_ENABLED="$enabled"
+	TRAFFIC_API_PORT="$port"
+}
+
 # 生成基础 config.json 内容（输出到 stdout）
-# 包含 log、outbounds (direct/block) 与按开关组装的 routing 规则
+# 包含 log、outbounds (direct/block)、按开关组装的 routing 规则与可选流量统计 API/policy
 build_base_config_json() {
 	routing_load_state
 	logging_load_state
+	traffic_load_state
 	local rules="[]" access_dest="none"
 	[[ "$LOG_ACCESS_ENABLED" == "1" ]] && access_dest="$XRAY_ACCESS_LOG"
 
@@ -80,7 +119,8 @@ build_base_config_json() {
 		direct_outbound='{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}],"finalRules":[{"action":"allow"}]}}'
 	fi
 
-	jq -n \
+	local base_json
+	base_json="$(jq -n \
 		--arg access_log "$access_dest" \
 		--arg error_log "$XRAY_ERROR_LOG" \
 		--argjson rules "$rules" \
@@ -105,7 +145,36 @@ build_base_config_json() {
 					}
 				}
 			]
-		}'
+		}')" || return 1
+
+	if [[ "$TRAFFIC_ENABLED" == "1" ]]; then
+		# 使用 Xray 原生 api.listen 仅绑定本机回环，无需额外 dokodemo 入站和路由规则
+		jq --arg listen "127.0.0.1:${TRAFFIC_API_PORT}" \
+			'. + {
+				stats: {},
+				api: {
+					tag: "api",
+					listen: $listen,
+					services: ["StatsService"]
+				},
+				policy: {
+					levels: {
+						"0": {
+							statsUserUplink: true,
+							statsUserDownlink: true
+						}
+					},
+					system: {
+						statsInboundUplink: true,
+						statsInboundDownlink: true,
+						statsOutboundUplink: true,
+						statsOutboundDownlink: true
+					}
+				}
+			}' <<<"$base_json"
+	else
+		printf '%s\n' "$base_json"
+	fi
 }
 
 # 校验 Xray 完整配置（base config + confdir）

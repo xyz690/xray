@@ -1381,16 +1381,17 @@ main_menu() {
 		printf '  4. 删除节点\n'
 		printf '  5. 批量导出全部节点链接（明文 / Base64）\n'
 		print_line
-		printf '  6. 服务与日志管理（启停 / 重启 / 错误与访问日志）\n'
-		printf '  7. 网络与安全（防火墙 / BBR / 路由规则 / 对外地址）\n'
-		printf '  8. 一键体检与排错 (doctor)\n'
-		printf '  9. 更新与备份（更新组件 / 备份与恢复配置）\n'
-		printf ' 10. 卸载 Xray\n'
+		printf '  6. 流量监控（查看 / 实时速率 / 开启与关闭 / 清零）\n'
+		printf '  7. 服务与日志管理（启停 / 重启 / 错误与访问日志）\n'
+		printf '  8. 网络与安全（防火墙 / BBR / 路由规则 / 对外地址）\n'
+		printf '  9. 一键体检与排错 (doctor)\n'
+		printf ' 10. 更新与备份（更新组件 / 备份与恢复配置）\n'
+		printf ' 11. 卸载 Xray\n'
 		printf '  0. 退出\n'
 		print_line
 
 		local choice
-		choice="$(prompt_input "请输入操作编号 (0-10)" "0")"
+		choice="$(prompt_input "请输入操作编号 (0-11)" "0")"
 		case "$choice" in
 		1)
 			local tag uref=""
@@ -1427,6 +1428,9 @@ main_menu() {
 			pause
 			;;
 		6)
+			traffic_menu
+			;;
+		7)
 			logging_load_state
 			local acc_badge
 			acc_badge="$([[ "$LOG_ACCESS_ENABLED" == "1" ]] && printf '%b已开启%b' "$YELLOW" "$NC" || printf '%b已关闭%b' "$GRAY" "$NC")"
@@ -1455,7 +1459,7 @@ main_menu() {
 			esac
 			pause
 			;;
-		7)
+		8)
 			print_header "网络与安全设置"
 			printf '  1. 查看防火墙状态并同步放行规则\n  2. 开启 TCP BBR 加速\n  3. 路由规则开关（防 SSRF / 禁 BT / 禁广告）\n  4. 设置对外连接地址（IPv4 / IPv6 / 自定义域名或中转 IP）\n  0. 返回\n'
 			local nc
@@ -1468,11 +1472,11 @@ main_menu() {
 			esac
 			pause
 			;;
-		8)
+		9)
 			doctor_run || true
 			pause
 			;;
-		9)
+		10)
 			print_header "更新与配置备份"
 			printf '  1. 更新组件（Xray 内核 / Geo 规则 / 脚本 / Caddy）\n'
 			printf '  2. 一键备份全部配置 (.tar.gz)\n'
@@ -1487,7 +1491,7 @@ main_menu() {
 			esac
 			pause
 			;;
-		10)
+		11)
 			cmd_uninstall && exit 0
 			pause
 			;;
@@ -1495,7 +1499,7 @@ main_menu() {
 			exit 0
 			;;
 		*)
-			log_warn "无效选项，请输入 0-10。"
+			log_warn "无效选项，请输入 0-11。"
 			;;
 		esac
 	done
