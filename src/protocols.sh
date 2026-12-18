@@ -300,6 +300,10 @@ build_inbound_vless_xhttp_tls() {
 						host: $host,
 						path: $path,
 						mode: $mode
+					},
+					sockopt: {
+						# 入站仅监听 127.0.0.1 供本机 Caddy 反代，信任 X-Forwarded-For 以记录真实来源 IP 并避免 error.log 刷警告
+						trustedXForwardedFor: ["X-Forwarded-For"]
 					}
 				},
 				sniffing: {

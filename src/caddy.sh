@@ -49,7 +49,10 @@ caddy_write_xhttp_site() {
 ${domain} {
 	@xhttp path ${clean_path} ${clean_path}/*
 	handle @xhttp {
-		reverse_proxy h2c://127.0.0.1:${internal_port}
+		# 禁用响应缓冲，确保 XHTTP stream-up / stream-one 流式传输不被中间层卡住
+		reverse_proxy h2c://127.0.0.1:${internal_port} {
+			flush_interval -1
+		}
 	}
 	handle {
 		reverse_proxy ${upstream} {
@@ -63,7 +66,10 @@ EOF
 ${domain} {
 	@xhttp path ${clean_path} ${clean_path}/*
 	handle @xhttp {
-		reverse_proxy h2c://127.0.0.1:${internal_port}
+		# 禁用响应缓冲，确保 XHTTP stream-up / stream-one 流式传输不被中间层卡住
+		reverse_proxy h2c://127.0.0.1:${internal_port} {
+			flush_interval -1
+		}
 	}
 	handle {
 		header Content-Type "text/html; charset=utf-8"

@@ -635,6 +635,7 @@ doctor_run() {
 		printf '  %b仍连不上时按顺序核对:%b\n' "$BOLD" "$NC"
 		printf '    1) 核对第 7 节 Check-Host 与 tcp.ping.pe 状态（随时 '\''xr ping'\'' 复测）\n'
 		printf '    2) 若外网超时，检查云安全组 / 云防火墙是否放行对应端口\n'
+		printf '    3) 将客户端软件与 Xray 核心更新到最新版本后重新导入节点（旧版客户端可能不识别 XHTTP 等新协议）\n'
 	else
 		log_warn "体检完成：发现 ${issues} 项异常，请按上方红色 [异常] 排查。"
 	fi
