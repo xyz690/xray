@@ -111,6 +111,7 @@ xr uninstall        # 彻底卸载并清理所有规则与残留
 - **iOS**：Shadowrocket / Happ / [Karing](https://github.com/KaringX/karing)
 
 **新手 3 步连接**：
+
 1. 安装完成后复制终端里的 `vless://...` 分享链接（若终端二维码因字体/屏幕变形扫不出，直接复制链接最稳定；有多节点可执行 `xr export` 全选批量复制）。
 2. 在电脑端打开 **v2rayN** 按 `Ctrl+V` 直接粘贴导入；在手机端打开 **v2rayNG / Shadowrocket / Karing** 点击右上角 `+` 选择「从剪贴板导入」或「扫描二维码」。
 3. 选中导入的节点并开启客户端底部的「自动配置系统代理」或「TUN / VPN 开关」即可上网。
@@ -120,12 +121,17 @@ xr uninstall        # 彻底卸载并清理所有规则与残留
 ## 常见问题排查
 
 1. **装完连不上怎么办？**
+
    运行 `xr doctor`，按提示重点检查两点：
    - 若使用带**安全组 / 云防火墙**的云厂商（如 AWS / 阿里云 / 腾讯云 / Oracle 等），确认网页控制台已放行对应端口（默认 `443/tcp`；若启用 Hysteria2 端口跳跃还需放行对应 UDP 端口段，如 `20000-50000/udp`）。搬瓦工 / DMIT / Vultr 等默认全放行的 VPS 可跳过此项。
    - 若本机体检全绿仍连不上，可直接运行 `xr ping [tag]` 通过 Check-Host 确认外网端口是否可达，并打开输出的 `tcp.ping.pe` 链接对比国内三网（国外通、国内三网不通大概率为 IP 或该端口受限，可先用 `xr edit` 换端口复测）；若使用 REALITY，确认所选伪装目标域名在本机房可达且支持 TLS 1.3。
+
 2. **同时部署 REALITY 和 VLESS-XHTTP-TLS 提示 443 冲突？**
+
    Caddy 需要独占 80/443 端口自动签发 HTTPS 证书；在交互添加 `VLESS-XHTTP-TLS` 时脚本会自动引导将冲突的 443 节点一键迁移至高位端口，无需手工改配置。
+
 3. **如何排查访问日志或节省磁盘？**
+
    为防止小盘 VPS 长期运行磁盘爆满，脚本默认关闭 `access.log`（仅保留 `error.log`）。如需临时排错可执行 `xr log on`，排查完毕后再 `xr log off`。
 
 ---
@@ -134,9 +140,25 @@ xr uninstall        # 彻底卸载并清理所有规则与残留
 
 完整图文与进阶排错请查看 [项目 Wiki 首页](https://github.com/xyz690/xray/wiki)：
 
-- **新手必读**：[VLESS + Vision + REALITY 一键搭建（免域名）](https://github.com/xyz690/xray/wiki/VLESS-Vision-REALITY-一键搭建教程) · [客户端导入教程（v2rayN / v2rayNG / Shadowrocket / Karing）](https://github.com/xyz690/xray/wiki/客户端导入教程-v2rayN-v2rayNG-Shadowrocket-Karing) · [VPS 选购与线路指南](https://github.com/xyz690/xray/wiki/VPS选购与线路指南-搬瓦工CN2-GIA-Vultr按小时计费与免折腾JMS)
-- **协议进阶**：[协议选型对比（REALITY / XHTTP / Hy2 / SS2022）](https://github.com/xyz690/xray/wiki/Xray协议选型指南-REALITY-XHTTP-Hysteria2-SS2022对比) · [Xray 原生 Hysteria2 与 UDP 端口跳跃](https://github.com/xyz690/xray/wiki/Xray-原生-Hysteria2-搭建与UDP端口跳跃教程) · [VLESS + XHTTP + TLS 与过 Cloudflare CDN](https://github.com/xyz690/xray/wiki/VLESS-XHTTP-TLS-搭建与过Cloudflare-CDN教程)
-- **排错与运维**：[装完连不上？排查与端口被墙检测](https://github.com/xyz690/xray/wiki/Xray搭建完连不上怎么办-排查与端口被墙检测指南) · [云服务器安全组与防火墙放行](https://github.com/xyz690/xray/wiki/云服务器安全组与防火墙放行教程-AWS-Oracle-阿里云-腾讯云) · [REALITY SNI 选型避坑](https://github.com/xyz690/xray/wiki/REALITY伪装目标域名SNI怎么选-避坑清单与实测方法) · [单节点多用户与实时流量监控](https://github.com/xyz690/xray/wiki/单节点多用户管理-共享443端口与实时流量监控) · [备份迁移与全量 CLI 手册](https://github.com/xyz690/xray/wiki/CLI命令速查与架构设计-xr全量命令参数手册)
+### 新手必读
+
+- [VLESS + Vision + REALITY 一键搭建（免域名）](https://github.com/xyz690/xray/wiki/VLESS-Vision-REALITY-一键搭建教程)
+- [客户端导入教程（v2rayN / v2rayNG / Shadowrocket / Karing）](https://github.com/xyz690/xray/wiki/客户端导入教程-v2rayN-v2rayNG-Shadowrocket-Karing)
+- [VPS 选购与线路指南](https://github.com/xyz690/xray/wiki/VPS选购与线路指南-搬瓦工CN2-GIA-Vultr按小时计费与免折腾JMS)
+
+### 协议进阶
+
+- [协议选型对比（REALITY / XHTTP / Hy2 / SS2022）](https://github.com/xyz690/xray/wiki/Xray协议选型指南-REALITY-XHTTP-Hysteria2-SS2022对比)
+- [Xray 原生 Hysteria2 与 UDP 端口跳跃](https://github.com/xyz690/xray/wiki/Xray-原生-Hysteria2-搭建与UDP端口跳跃教程)
+- [VLESS + XHTTP + TLS 与过 Cloudflare CDN](https://github.com/xyz690/xray/wiki/VLESS-XHTTP-TLS-搭建与过Cloudflare-CDN教程)
+
+### 排错与运维
+
+- [装完连不上？排查与端口被墙检测](https://github.com/xyz690/xray/wiki/Xray搭建完连不上怎么办-排查与端口被墙检测指南)
+- [云服务器安全组与防火墙放行](https://github.com/xyz690/xray/wiki/云服务器安全组与防火墙放行教程-AWS-Oracle-阿里云-腾讯云)
+- [REALITY SNI 选型避坑](https://github.com/xyz690/xray/wiki/REALITY伪装目标域名SNI怎么选-避坑清单与实测方法)
+- [单节点多用户与实时流量监控](https://github.com/xyz690/xray/wiki/单节点多用户管理-共享443端口与实时流量监控)
+- [备份迁移与全量 CLI 手册](https://github.com/xyz690/xray/wiki/CLI命令速查与架构设计-xr全量命令参数手册)
 
 ---
 
