@@ -43,7 +43,8 @@ Xray 管理工具 (xr ${XRAYCTL_VERSION})
   xr del [tag] [--yes]      删除节点并自动回收端口与规则
 
 运维与排错:
-  xr doctor                 一键体检与新手中文排错报告
+  xr doctor                 一键体检与新手中文排错报告（含外网连通性）
+  xr ping [tag|all|IP:端口] 检测节点或指定端口的外网连通性与被墙对照链接
   xr status|start|stop|restart  控制 xray.service
   xr test                   校验当前 Xray 全量配置语法
   xr log [status|on|off]    查看访问日志或切换开关（默认关闭防占满磁盘）
@@ -126,6 +127,9 @@ main() {
 		;;
 	doctor | diag | check)
 		doctor_run
+		;;
+	ping | probe)
+		cmd_ping "$@"
 		;;
 	status | s)
 		svc_action status xray

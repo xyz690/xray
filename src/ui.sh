@@ -122,12 +122,12 @@ _apply_runtime_changes() {
 # 添加新节点（支持全交互向导，也支持命令行参数一键创建）
 # 用法: cmd_add [proto] [--tag NAME] [--port N] [--sni DOMAIN] [--fp FP] [--domain D] [--path P]
 #               [--masq URL] [--hop START-END] [--cert FILE --key FILE] [--method M]
-#               [--user U] [--pass P] [--listen ADDR] [--target HOST:PORT] [--network tcp,udp] [--auto] [--no-qr]
+#               [--user U] [--pass P] [--listen ADDR] [--target HOST:PORT] [--network tcp,udp] [--auto] [--no-qr] [--no-check]
 # shellcheck disable=SC2120
 cmd_add() {
 	local proto="" opt_tag="" opt_port="" opt_sni="" opt_fp="" opt_domain="" opt_path=""
 	local opt_masq="" opt_hop="" opt_cert="" opt_key="" opt_method="" opt_user="" opt_pass=""
-	local opt_listen="" opt_target="" opt_net="" opt_auto=0 opt_no_qr=0
+	local opt_listen="" opt_target="" opt_net="" opt_auto=0 opt_no_qr=0 opt_no_check=0
 
 	if (($# > 0)) && [[ "$1" != --* ]]; then
 		proto="$(normalize_proto_name "$1")" || {
@@ -157,6 +157,7 @@ cmd_add() {
 		--network) opt_net="$2"; shift 2 ;;
 		--auto) opt_auto=1; shift ;;
 		--no-qr) opt_no_qr=1; shift ;;
+		--no-check) opt_no_check=1; shift ;;
 		*) log_err "未知参数: $1"; return 1 ;;
 		esac
 	done
@@ -557,6 +558,9 @@ cmd_add() {
 	else
 		node_print_info "$tag"
 	fi
+	if ((opt_no_check == 0)); then
+		doctor_post_node_check "$tag" "$opt_auto"
+	fi
 }
 
 # 修改已有节点常用参数（端口、UUID/密码、SNI/伪装等）
@@ -800,6 +804,10 @@ cmd_edit() {
 	_apply_runtime_changes || true
 	log_ok "节点 ${tag} 修改成功！"
 	node_print_info "$tag" "" "$edited_user"
+	# 修改对外监听端口后顺带引导做一次外网连通性与被墙对照检测
+	if [[ "$op" == "1" && "$ntype" != "vless-xhttp-tls" ]]; then
+		doctor_post_node_check "$tag" 0
+	fi
 }
 
 # 交互式选择节点内的某个用户（单用户自动返回，多用户展示列表）
@@ -1349,6 +1357,118 @@ cmd_uninstall() {
 	rm -f "$XRAY_BIN" "$XRAYCTL_BIN" "$XRAYCTL_SHORT_BIN"
 	rm -rf "$XRAY_ASSET_DIR" "$XRAY_CONF_DIR" "$XRAY_LOG_DIR" "$XRAYCTL_DIR"
 	log_ok "Xray 及 xr 管理脚本已彻底卸载干净。"
+	printf '%b提示%b: 感谢使用 xr！如果觉得自建维护麻烦，可了解官方免维护线路 JMS (CN2 GIA): %bhttps://www.itblogcn.com/article/1012.html%b\n' "$GRAY" "$NC" "$CYAN" "$NC"
+}
+
+# 节点与任意 IP:端口 的外网连通性与被墙对照检测（xr ping [tag|all|port|host:port]）
+# 参数: $1 可选目标（空则交互选择节点；支持 all / 节点tag / 端口号 / IP或域名:端口）
+# shellcheck disable=SC2120
+cmd_ping() {
+	local target="${1:-}"
+
+	# 预热公网 IP 缓存，避免后续子 shell 重复外网查询
+	if [[ -z "${XRAYCTL_OFFLINE:-}" || -n "${XRAYCTL_PUBLIC_IP:-}" ]]; then
+		public_host_load
+		case "$PUBLIC_HOST_MODE" in
+		ipv4) refresh_public_ip_cache 4 ;;
+		ipv6) refresh_public_ip_cache 6 ;;
+		auto) refresh_public_ip_cache auto ;;
+		esac
+	fi
+
+	# 1. 指定检测全部已配置节点
+	if [[ "$target" == "all" || "$target" == "--all" || "$target" == "-a" ]]; then
+		local tags=() t
+		while IFS= read -r t; do
+			[[ -n "$t" ]] && tags+=("$t")
+		done < <(list_node_tags)
+		if ((${#tags[@]} == 0)); then
+			log_warn "当前尚未配置任何节点（也可直接测试任意地址: xr ping <IP或域名>:<端口>）。"
+			return 0
+		fi
+		print_header "全部节点外网连通性与被墙对照检测"
+		local fail_cnt=0 rc=0
+		for t in "${tags[@]}"; do
+			rc=0
+			doctor_check_node_connectivity "$t" || rc=$?
+			((rc == 1)) && ((fail_cnt += 1))
+			print_line
+		done
+		return "$((fail_cnt > 0 ? 1 : 0))"
+	fi
+
+	# 2. 直接传入已存在节点 tag
+	if [[ -n "$target" ]] && node_exists "$target"; then
+		print_header "节点外网连通性与被墙对照检测: ${target}"
+		doctor_check_node_connectivity "$target"
+		return $?
+	fi
+
+	# 3. 直接传入纯端口号（自动拼接本机对外连接地址）
+	if [[ -n "$target" ]] && is_valid_port "$target"; then
+		local host
+		host="$(public_host_resolve 2>/dev/null || true)"
+		if [[ -z "$host" ]]; then
+			log_err "无法自动解析本机公网地址，请显式传入目标: xr ping <IP或域名>:${target}"
+			return 1
+		fi
+		print_header "端口外网连通性与被墙对照检测: ${host}:${target}"
+		doctor_check_port_reachability "$host" "$target" "tcp"
+		return $?
+	fi
+
+	# 4. 直接传入 HOST:PORT（支持 IPv4:port、domain:port 与 [IPv6]:port）
+	if [[ -n "$target" && "$target" == *:* ]]; then
+		local t_port="${target##*:}"
+		local t_host="${target%:*}"
+		t_host="${t_host#[}"
+		t_host="${t_host%]}"
+		if is_valid_port "$t_port" && { is_valid_ipv4 "$t_host" || is_valid_ipv6 "$t_host" || is_valid_domain "$t_host"; }; then
+			print_header "端口外网连通性与被墙对照检测: ${t_host}:${t_port}"
+			doctor_check_port_reachability "$t_host" "$t_port" "tcp"
+			return $?
+		fi
+		log_err "无效目标格式: '${target}'（示例: xr ping 1.2.3.4:443 或 xr ping <节点名>）"
+		return 1
+	fi
+
+	# 5. 传入非空但既不是已有节点也不是合法端口/地址
+	if [[ -n "$target" ]]; then
+		log_err "未找到节点 '${target}'，且非合法的 <端口> 或 <IP/域名:端口> 格式。"
+		return 1
+	fi
+
+	# 6. 无参数：单节点自动检测，多节点列出供选择（支持输入 all 测全部或自定义 IP:端口）
+	local tags=() t
+	while IFS= read -r t; do
+		[[ -n "$t" ]] && tags+=("$t")
+	done < <(list_node_tags)
+
+	if ((${#tags[@]} == 0)); then
+		log_warn "当前尚未配置任何节点。"
+		local custom
+		custom="$(prompt_input "请输入要测试的目标 (格式 IP:端口 或 域名:端口，留空返回)" "")"
+		[[ -z "$custom" ]] && return 0
+		cmd_ping "$custom"
+		return $?
+	fi
+
+	if ((${#tags[@]} == 1)); then
+		print_header "节点外网连通性与被墙对照检测: ${tags[0]}"
+		doctor_check_node_connectivity "${tags[0]}"
+		return $?
+	fi
+
+	nodes_print_table
+	local choice
+	choice="$(prompt_input "请输入节点序号 (1-${#tags[@]})、节点名、all（全部）或 自定义 IP:端口" "1")"
+	[[ -z "$choice" ]] && return 0
+	if [[ "$choice" =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= ${#tags[@]})); then
+		print_header "节点外网连通性与被墙对照检测: ${tags[$((choice - 1))]}"
+		doctor_check_node_connectivity "${tags[$((choice - 1))]}"
+		return $?
+	fi
+	cmd_ping "$choice"
 }
 
 # 交互式主菜单（无参数运行 xrayctl / xr 时展示）
@@ -1461,14 +1581,15 @@ main_menu() {
 			;;
 		8)
 			print_header "网络与安全设置"
-			printf '  1. 查看防火墙状态并同步放行规则\n  2. 开启 TCP BBR 加速\n  3. 路由规则开关（防 SSRF / 禁 BT / 禁广告）\n  4. 设置对外连接地址（IPv4 / IPv6 / 自定义域名或中转 IP）\n  0. 返回\n'
+			printf '  1. 查看防火墙状态并同步放行规则\n  2. 开启 TCP BBR 加速\n  3. 路由规则开关（防 SSRF / 禁 BT / 禁广告）\n  4. 设置对外连接地址（IPv4 / IPv6 / 自定义域名或中转 IP）\n  5. 检测节点端口外网连通性与被墙对照 (ping)\n  0. 返回\n'
 			local nc
-			nc="$(prompt_input "请选择 (0-4)" "0")"
+			nc="$(prompt_input "请选择 (0-5)" "0")"
 			case "$nc" in
 			1) firewall_sync; firewall_print_summary ;;
 			2) cmd_bbr ;;
 			3) cmd_routing ;;
 			4) cmd_host ;;
+			5) cmd_ping || true ;;
 			esac
 			pause
 			;;

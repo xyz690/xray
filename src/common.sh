@@ -346,6 +346,35 @@ is_valid_ipv6() {
 	[[ "$ip" == *:* && "$ip" =~ ^[0-9a-fA-F:]+$ ]]
 }
 
+# 判断主机地址是否为内网/回环/保留占位地址（不适合发起公网探测）
+# 参数: $1 IP 或域名字符串
+# 返回: 0 内网或不可公网探测地址 / 1 公网地址或公网域名
+is_private_or_loopback_host() {
+	local h="${1:-}"
+	h="${h#[}"
+	h="${h%]}"
+	h="${h,,}"
+	[[ -z "$h" || "$h" == "localhost" || "$h" == "your_server_ip" || "$h" == *.local || "$h" == *.invalid ]] && return 0
+	if is_valid_ipv4 "$h"; then
+		local o1 o2 o3 o4
+		IFS='.' read -r o1 o2 o3 o4 <<<"$h"
+		# 使用 10# 强制十进制，避免含前导零字段触发八进制解析异常
+		((10#$o1 == 0 || 10#$o1 == 10 || 10#$o1 == 127)) && return 0
+		((10#$o1 == 169 && 10#$o2 == 254)) && return 0
+		((10#$o1 == 172 && 10#$o2 >= 16 && 10#$o2 <= 31)) && return 0
+		((10#$o1 == 192 && 10#$o2 == 168)) && return 0
+		((10#$o1 == 100 && 10#$o2 >= 64 && 10#$o2 <= 127)) && return 0
+		return 1
+	fi
+	if is_valid_ipv6 "$h"; then
+		case "$h" in
+		:: | ::1 | fc* | fd* | fe8* | fe9* | fea* | feb*) return 0 ;;
+		esac
+		return 1
+	fi
+	return 1
+}
+
 # 格式化主机名用于 URL（IPv6 自动加方括号）
 # 参数: $1 主机/IP
 format_host_for_url() {

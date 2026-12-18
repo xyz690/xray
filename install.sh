@@ -218,6 +218,7 @@ main() {
 	printf '  %bxr export%b            批量导出全部节点链接（便于一次性粘贴导入）\n' "$GREEN" "$NC"
 	printf '  %bxr user%b              单节点多用户管理（共享端口，给多设备/亲友独立分配）\n' "$GREEN" "$NC"
 	printf '  %bxr add%b               添加 XHTTP / Hysteria2 / SS-2022 等更多节点\n' "$GREEN" "$NC"
+	printf '  %bxr ping%b              检测节点外网端口连通性与国内被墙对照\n' "$GREEN" "$NC"
 	printf '  %bxr doctor%b            连不上时一键体检排查原因\n\n' "$GREEN" "$NC"
 }
 

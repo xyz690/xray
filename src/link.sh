@@ -406,6 +406,7 @@ node_print_info() {
 		print_line
 		printf '%b快速导入%b: 电脑端 v2rayN 复制上方链接按 Ctrl+V；手机端 v2rayNG / Shadowrocket / Karing 扫码或点「+」从剪贴板导入后开启代理（如终端二维码变形扫不出，直接复制链接更稳）。\n' "$GRAY" "$NC"
 		printf '%b推荐客户端%b: Windows/Linux/macOS 用 v2rayN / Karing；Android 用 v2rayNG / Karing；iOS 用 Shadowrocket / Happ / Karing（请保持内核较新）。\n' "$GRAY" "$NC"
+		printf '%b免折腾备选%b: 嫌自建维护麻烦或担心被墙，可了解搬瓦工官方免维护线路 JMS (CN2 GIA): %bhttps://www.itblogcn.com/article/1012.html%b\n' "$GRAY" "$NC" "$CYAN" "$NC"
 	fi
 }
 

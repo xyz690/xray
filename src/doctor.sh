@@ -1,8 +1,351 @@
-# 一键体检与新手中文排错助手（xrayctl doctor；被 source 时无副作用）
+# 一键体检、外网端口连通性探测与新手中文排错助手（xrayctl doctor / ping；被 source 时无副作用）
 
 _doc_ok() { printf '  %b[正常]%b %s\n' "$GREEN" "$NC" "$*"; }
 _doc_warn() { printf '  %b[警告]%b %s\n' "$YELLOW" "$NC" "$*"; }
 _doc_fail() { printf '  %b[异常]%b %s\n' "$RED" "$NC" "$*"; }
+
+# 解析单个节点的对外连接端点信息，供外网连通性探测与排错提示复用
+# 参数: $1 节点 tag
+# 产出变量: NODE_EP_TYPE, NODE_EP_HOST, NODE_EP_PORT, NODE_EP_TRANSPORT(tcp|udp|both),
+#           NODE_EP_LOCAL_PORT, NODE_EP_LISTEN
+# 返回: 0 成功 / 1 节点不存在
+node_resolve_public_endpoint() {
+	local tag="$1" cfg="${XRAY_CONFD_DIR}/${1}.json"
+	[[ -f "$cfg" ]] || return 1
+
+	NODE_EP_TYPE="$(node_detect_type "$tag")"
+	NODE_EP_HOST="$(_node_connect_host "$tag")"
+	NODE_EP_LOCAL_PORT="$(jq -r '.inbounds[0].port // empty' "$cfg")"
+	NODE_EP_LISTEN="$(jq -r '.inbounds[0].listen // empty' "$cfg")"
+	NODE_EP_PORT="$NODE_EP_LOCAL_PORT"
+	NODE_EP_TRANSPORT="tcp"
+
+	case "$NODE_EP_TYPE" in
+	vless-xhttp-tls)
+		# Caddy 独占公网 443 提供 TLS 入口，Xray 仅监听本机回环内部端口
+		NODE_EP_PORT="443"
+		NODE_EP_TRANSPORT="tcp"
+		NODE_EP_LISTEN=""
+		;;
+	hysteria2)
+		NODE_EP_TRANSPORT="udp"
+		;;
+	ss2022 | socks5)
+		NODE_EP_TRANSPORT="both"
+		;;
+	dokodemo)
+		local net
+		net="$(jq -r '.inbounds[0].settings.network // "tcp,udp"' "$cfg")"
+		net="${net,,}"
+		if [[ "$net" == *tcp* && "$net" == *udp* ]]; then
+			NODE_EP_TRANSPORT="both"
+		elif [[ "$net" == *udp* ]]; then
+			NODE_EP_TRANSPORT="udp"
+		else
+			NODE_EP_TRANSPORT="tcp"
+		fi
+		;;
+	*)
+		NODE_EP_TRANSPORT="tcp"
+		;;
+	esac
+	return 0
+}
+
+# 解析 Check-Host check-tcp 任务元数据与轮询结果 JSON（纯函数，无网络副作用）
+# 参数: $1 check-tcp 初始响应 JSON  $2 check-result 轮询响应 JSON
+# 产出变量: CHKHOST_TOTAL, CHKHOST_DONE, CHKHOST_OK, CHKHOST_FAIL, CHKHOST_AVG_MS,
+#           CHKHOST_TOP_ERR, CHKHOST_REPORT_URL, CHKHOST_OK_COUNTRIES, CHKHOST_FAIL_COUNTRIES
+# 返回: 0 解析成功 / 1 JSON 非法
+parse_check_host_tcp_result() {
+	local init_json="$1" result_json="$2"
+	CHKHOST_TOTAL=0
+	CHKHOST_DONE=0
+	CHKHOST_OK=0
+	CHKHOST_FAIL=0
+	CHKHOST_AVG_MS=0
+	CHKHOST_TOP_ERR=""
+	CHKHOST_REPORT_URL=""
+	CHKHOST_OK_COUNTRIES=""
+	CHKHOST_FAIL_COUNTRIES=""
+
+	jq -e 'type == "object"' <<<"$init_json" >/dev/null 2>&1 || return 1
+	jq -e 'type == "object"' <<<"$result_json" >/dev/null 2>&1 || return 1
+
+	local fields=()
+	mapfile -t fields < <(jq -r --argjson init "$init_json" '
+		($init.nodes // {}) as $meta |
+		($init.permanent_link // "") as $link |
+		(to_entries) as $entries |
+		($entries | length) as $total |
+		[ $entries[] | select(.value != null and (.value | type) == "array" and (.value[0] | type) == "object") ] as $done |
+		[ $done[] | select((.value[0].error // "") == "" and (.value[0].time | type) == "number") ] as $ok |
+		[ $done[] | select((.value[0].error // "") != "") ] as $fail |
+		(if ($ok | length) > 0 then (([$ok[].value[0].time] | add) / ($ok | length) * 1000 | round) else 0 end) as $avg |
+		(if ($fail | length) > 0 then ($fail | group_by(.value[0].error) | max_by(length) | .[0].value[0].error) else "" end) as $top_err |
+		([ $ok[] | ($meta[.key][1] // .key) ] | unique | .[:5] | join(", ")) as $ok_c |
+		([ $fail[] | ($meta[.key][1] // .key) ] | unique | .[:5] | join(", ")) as $fail_c |
+		[
+			$total,
+			($done | length),
+			($ok | length),
+			($fail | length),
+			$avg,
+			$top_err,
+			$link,
+			$ok_c,
+			$fail_c
+		] | .[] | tostring | gsub("[\r\n]"; " ")
+	' <<<"$result_json" 2>/dev/null) || return 1
+
+	((${#fields[@]} >= 9)) || return 1
+	CHKHOST_TOTAL="${fields[0]}"
+	CHKHOST_DONE="${fields[1]}"
+	CHKHOST_OK="${fields[2]}"
+	CHKHOST_FAIL="${fields[3]}"
+	CHKHOST_AVG_MS="${fields[4]}"
+	CHKHOST_TOP_ERR="${fields[5]}"
+	CHKHOST_REPORT_URL="${fields[6]}"
+	CHKHOST_OK_COUNTRIES="${fields[7]}"
+	CHKHOST_FAIL_COUNTRIES="${fields[8]}"
+	return 0
+}
+
+# 调用 Check-Host 免费公开 API 探测指定公网地址与 TCP 端口的外网可达性
+# 参数: $1 主机(IPv4 或域名)  $2 端口号  $3 可选，最大探测节点数（默认 6）
+# 产出变量: CHKHOST_* 及失败时的 CHKHOST_API_ERROR
+# 返回: 0 至少 1 个海外节点连通 / 1 已返回节点全部失败 / 2 API 请求失败、限流或超时
+probe_port_check_host() {
+	local host="$1" port="$2" max_nodes="${3:-6}"
+	local api_base="${XRAYCTL_CHECK_HOST_API:-https://check-host.net}"
+	local poll_delay="${XRAYCTL_CHECK_HOST_POLL_DELAY:-2}"
+	local poll_max="${XRAYCTL_CHECK_HOST_POLL_MAX:-3}"
+	api_base="${api_base%/}"
+
+	CHKHOST_API_ERROR=""
+	CHKHOST_TOTAL=0
+	CHKHOST_DONE=0
+	CHKHOST_OK=0
+	CHKHOST_FAIL=0
+	CHKHOST_AVG_MS=0
+	CHKHOST_TOP_ERR=""
+	CHKHOST_REPORT_URL=""
+	CHKHOST_OK_COUNTRIES=""
+	CHKHOST_FAIL_COUNTRIES=""
+
+	if ! command -v curl >/dev/null 2>&1; then
+		CHKHOST_API_ERROR="缺少 curl 命令"
+		return 2
+	fi
+
+	local curl_args=(-fsSL --connect-timeout 5 --max-time 10 -H "Accept: application/json")
+	[[ -n "${XRAYCTL_PROXY:-}" ]] && curl_args+=(-x "$XRAYCTL_PROXY")
+
+	local target_enc init_json req_id api_ok
+	target_enc="$(url_encode "${host}:${port}")"
+	init_json="$(curl "${curl_args[@]}" "${api_base}/check-tcp?host=${target_enc}&max_nodes=${max_nodes}" 2>/dev/null || true)"
+	if [[ -z "$init_json" ]]; then
+		CHKHOST_API_ERROR="无法连接 Check-Host 接口或请求超时"
+		return 2
+	fi
+
+	api_ok="$(jq -r '.ok // 0' <<<"$init_json" 2>/dev/null || echo 0)"
+	req_id="$(jq -r '.request_id // empty' <<<"$init_json" 2>/dev/null || true)"
+	if [[ "$api_ok" != "1" || -z "$req_id" ]]; then
+		CHKHOST_API_ERROR="$(jq -r '.error // "接口返回异常或触发频率限制"' <<<"$init_json" 2>/dev/null || echo "接口返回异常")"
+		return 2
+	fi
+
+	local attempt res_json=""
+	for ((attempt = 1; attempt <= poll_max; attempt++)); do
+		if [[ "$poll_delay" != "0" ]]; then
+			sleep "$poll_delay"
+		fi
+		res_json="$(curl "${curl_args[@]}" "${api_base}/check-result/${req_id}" 2>/dev/null || true)"
+		if [[ -n "$res_json" ]] && parse_check_host_tcp_result "$init_json" "$res_json"; then
+			if ((CHKHOST_TOTAL > 0 && CHKHOST_DONE >= CHKHOST_TOTAL)); then
+				break
+			fi
+		fi
+	done
+
+	if ((CHKHOST_OK > 0)); then
+		return 0
+	fi
+	if ((CHKHOST_FAIL > 0)); then
+		return 1
+	fi
+	CHKHOST_API_ERROR="探测节点暂未返回结果"
+	return 2
+}
+
+# 打印国内三网 / 被墙对照链接与判定口诀
+# 参数: $1 主机(IP 或域名)  $2 端口号
+doctor_print_ping_pe_hint() {
+	local host="$1" port="$2"
+	if is_valid_ipv6 "$host"; then
+		printf '    %bIPv6 排查提示%b: 在线 TCP 探测接口对裸 IPv6 支持有限，建议在本地支持 IPv6 的网络用客户端直测，或执行: nc -6 -zv %s %s\n' \
+			"$GRAY" "$NC" "$host" "$port"
+		return 0
+	fi
+	printf '    %b国内/被墙对照（请复制到本地浏览器打开）:%b\n' "$CYAN" "$NC"
+	printf '      - tcp.ping.pe (海内外直观对比): %bhttps://tcp.ping.pe/%s:%s%b\n' "$BOLD" "$host" "$port" "$NC"
+	printf '      - ITDog (国内三网详细检测)    : https://www.itdog.cn/tcping/\n'
+	printf '    %b判定参考%b: 外网通 + 国内三网全红 ≈ IP 或该端口被墙（可先用 '\''xr edit'\'' 换端口复测）；内外网均不通 = 检查云安全组 / 防火墙 / 服务监听。\n' \
+		"$GRAY" "$NC"
+	printf '    %b免折腾备选%b: 长期被墙或晚高峰拥堵不想折腾换机？可了解官方免被墙线路 JMS: %bhttps://www.itblogcn.com/article/1012.html%b\n' \
+		"$GRAY" "$NC" "$CYAN" "$NC"
+}
+
+# 对指定公网地址与端口执行外网连通性检测并输出中文报告与被墙对照链接
+# 参数: $1 主机  $2 端口  $3 传输协议(tcp|udp|both)  $4 可选前缀标签（如 "节点 xxx: "）
+# 返回: 0 外网可达或无需探测 / 1 外网不可达 / 2 外部 API 暂不可用
+doctor_check_port_reachability() {
+	local host="$1" port="$2" transport="${3:-tcp}" prefix="${4:-}"
+
+	if [[ "$transport" == "udp" ]]; then
+		_doc_warn "${prefix}纯 UDP 协议 (${host}:${port}/udp)，Check-Host / tcp.ping.pe 等在线接口仅支持 TCP，无法直接探测 UDP 端口。"
+		printf '    %b排查提示%b: 请确认云厂商安全组/防火墙已放行 %s/udp（及端口跳跃段），并直接使用客户端连接实测。\n' "$GRAY" "$NC" "$port"
+		return 0
+	fi
+
+	if is_private_or_loopback_host "$host"; then
+		_doc_ok "${prefix}目标地址为内网/回环或测试占位 (${host}:${port})，跳过公网连通性探测。"
+		return 0
+	fi
+
+	if is_valid_ipv6 "$host"; then
+		_doc_warn "${prefix}对外地址为裸 IPv6 (${host}:${port})，Check-Host TCP 接口暂不支持裸 IPv6 地址。"
+		doctor_print_ping_pe_hint "$host" "$port"
+		return 0
+	fi
+
+	# 离线/沙箱环境跳过外网请求（显式配置 XRAYCTL_CHECK_HOST_API 时允许单元测试走本地 mock）
+	if [[ -z "${XRAYCTL_CHECK_HOST_API:-}" ]] && [[ -n "${XRAYCTL_OFFLINE:-}" || -n "${XRAYCTL_PREFIX:-}" ]]; then
+		_doc_ok "${prefix}目标 ${host}:${port}/tcp（离线/沙箱模式跳过 Check-Host 外网探测）"
+		doctor_print_ping_pe_hint "$host" "$port"
+		return 0
+	fi
+
+	printf '  %b[探测]%b 正在通过 Check-Host 检测外网 TCP 连通性 (%s:%s)，请稍候...\n' "$CYAN" "$NC" "$host" "$port"
+	local rc=0
+	probe_port_check_host "$host" "$port" 6 || rc=$?
+
+	case "$rc" in
+	0)
+		_doc_ok "${prefix}外网 TCP 端口可达 (${host}:${port})：${CHKHOST_OK}/${CHKHOST_DONE} 个海外节点连通，平均延迟 ${CHKHOST_AVG_MS} ms"
+		[[ -n "$CHKHOST_OK_COUNTRIES" ]] && printf '    %b连通地区%b: %s\n' "$GRAY" "$NC" "$CHKHOST_OK_COUNTRIES"
+		if ((CHKHOST_FAIL > 0)); then
+			_doc_warn "另有 ${CHKHOST_FAIL} 个节点未连通${CHKHOST_FAIL_COUNTRIES:+ (${CHKHOST_FAIL_COUNTRIES})}，可能为个别地区线路抖动或区域阻断。"
+		fi
+		[[ -n "$CHKHOST_REPORT_URL" ]] && printf '    %bCheck-Host 详情%b: %s\n' "$GRAY" "$NC" "$CHKHOST_REPORT_URL"
+		doctor_print_ping_pe_hint "$host" "$port"
+		return 0
+		;;
+	1)
+		_doc_fail "${prefix}外网 TCP 端口不可达 (${host}:${port})：0/${CHKHOST_DONE} 个海外节点连通（主要错误: ${CHKHOST_TOP_ERR:-未知}）"
+		if grep -qi "timed out" <<<"$CHKHOST_TOP_ERR"; then
+			_doc_warn "排查建议: 海外节点全部连接超时！若本机端口正在监听，大概率是云厂商网页后台「安全组 / 云防火墙」未放行 ${port}/tcp（或服务器防火墙拦截）。"
+		elif grep -qi "refused" <<<"$CHKHOST_TOP_ERR"; then
+			_doc_warn "排查建议: 连接被拒绝 (Connection refused)，流量已到达服务器但端口未在公网监听，请执行 'xr doctor' 检查服务状态与监听地址。"
+		else
+			_doc_warn "排查建议: 请检查服务运行状态、本地防火墙、云安全组与域名 DNS 解析。"
+		fi
+		[[ -n "$CHKHOST_REPORT_URL" ]] && printf '    %bCheck-Host 详情%b: %s\n' "$GRAY" "$NC" "$CHKHOST_REPORT_URL"
+		doctor_print_ping_pe_hint "$host" "$port"
+		return 1
+		;;
+	*)
+		_doc_warn "${prefix}Check-Host 外网探测暂不可用 (${CHKHOST_API_ERROR:-网络超时或频率受限})，请直接打开下方链接手动测试。"
+		doctor_print_ping_pe_hint "$host" "$port"
+		return 2
+		;;
+	esac
+}
+
+# 对单个已配置节点执行本机监听核对 + 外网端口连通性与被墙对照检测
+# 参数: $1 节点 tag
+# 返回: 0 正常或跳过 / 1 不可达 / 2 外部 API 暂不可用
+doctor_check_node_connectivity() {
+	local tag="$1"
+	if ! node_resolve_public_endpoint "$tag"; then
+		log_err "节点 ${tag} 不存在。"
+		return 1
+	fi
+
+	# 预热公网 IP 缓存由调用方或 _node_connect_host 完成；先在真实系统短暂确认本机监听就绪
+	if [[ -z "${XRAYCTL_PREFIX:-}" ]]; then
+		local listen_port="$NODE_EP_PORT" listen_proto="tcp" i ready=0
+		[[ "$NODE_EP_TRANSPORT" == "udp" ]] && listen_proto="udp"
+		for ((i = 0; i < 8; i++)); do
+			if is_port_in_use "$listen_port" "$listen_proto"; then
+				ready=1
+				break
+			fi
+			sleep 0.25
+		done
+		if ((ready == 1)); then
+			_doc_ok "本机监听正常: 端口 ${listen_port}/${listen_proto} 已就绪"
+		else
+			_doc_fail "本机端口 ${listen_port}/${listen_proto} 暂未检测到监听！请执行 'xr doctor' 查看服务与错误日志。"
+		fi
+	fi
+
+	if [[ "$NODE_EP_LISTEN" == "127.0.0.1" || "$NODE_EP_LISTEN" == "::1" ]]; then
+		_doc_ok "节点 ${tag} 仅监听本机回环 (${NODE_EP_LISTEN}:${NODE_EP_PORT})，无需外网连通性探测。"
+		return 0
+	fi
+
+	doctor_check_port_reachability "$NODE_EP_HOST" "$NODE_EP_PORT" "$NODE_EP_TRANSPORT" "节点 ${tag}: "
+}
+
+# 新增节点或修改端口后的连通性检测引导（不阻断主流程返回码）
+# 参数: $1 节点 tag  $2 auto_mode(0 交互询问[默认Y] / 1 自动静默检测)
+doctor_post_node_check() {
+	local tag="$1" auto_mode="${2:-0}"
+	node_resolve_public_endpoint "$tag" || return 0
+
+	# 仅监听回环或目标为私网/测试占位地址时静默跳过，避免干扰内网节点与自动化容器测试
+	if [[ "$NODE_EP_LISTEN" == "127.0.0.1" || "$NODE_EP_LISTEN" == "::1" ]] || is_private_or_loopback_host "$NODE_EP_HOST"; then
+		return 0
+	fi
+
+	print_line
+	if [[ "$NODE_EP_TRANSPORT" == "udp" ]]; then
+		local hop
+		hop="$(node_meta_get "$tag" '.hop_range' '')"
+		printf '%b连通性提示%b: 节点 %s 基于 UDP/QUIC（端口 %s/udp%s），在线 TCP 工具无法直接探测 UDP；如服务商启用安全组，请放行对应 UDP 端口后用客户端实测。\n' \
+			"$CYAN" "$NC" "$tag" "$NODE_EP_PORT" "${hop:+，端口跳跃 ${hop}/udp}"
+		return 0
+	fi
+
+	if is_valid_ipv6 "$NODE_EP_HOST"; then
+		printf '%b连通性提示%b: 节点 %s 对外地址为 IPv6 (%s:%s)，建议在本地支持 IPv6 的网络直接用客户端实测。\n' \
+			"$CYAN" "$NC" "$tag" "$NODE_EP_HOST" "$NODE_EP_PORT"
+		return 0
+	fi
+
+	# 离线或沙箱测试环境（且未配置 mock API）直接输出对照链接即可
+	if [[ -z "${XRAYCTL_CHECK_HOST_API:-}" ]] && [[ -n "${XRAYCTL_OFFLINE:-}" || -n "${XRAYCTL_PREFIX:-}" ]]; then
+		printf '%b连通性与被墙自检%b:\n' "$BOLD" "$NC"
+		doctor_print_ping_pe_hint "$NODE_EP_HOST" "$NODE_EP_PORT"
+		return 0
+	fi
+
+	if ((auto_mode == 1)); then
+		printf '%b正在自动检查新节点外网连通性...%b\n' "$BOLD" "$NC"
+		doctor_check_node_connectivity "$tag" || true
+		return 0
+	fi
+
+	if prompt_confirm "是否立即检测该节点外网端口连通性（Check-Host 外网探测 + tcp.ping.pe 被墙对照）？" "y"; then
+		doctor_check_node_connectivity "$tag" || true
+	else
+		printf '%b提示%b: 后续随时可执行 '\''xr ping %s'\'' 检测外网连通性，或在浏览器打开 https://tcp.ping.pe/%s:%s 核对国内是否受限。\n' \
+			"$GRAY" "$NC" "$tag" "$NODE_EP_HOST" "$NODE_EP_PORT"
+	fi
+	return 0
+}
 
 # 将常见 Xray 错误日志关键字翻译为小白能看懂的中文排查提示
 # 参数: $1 错误日志文本
@@ -225,8 +568,53 @@ doctor_run() {
 	fi
 	printf '  对外连接地址模式: %b%s%b (当前解析: %s)\n' "$CYAN" "$PUBLIC_HOST_MODE" "$NC" "$resolved_host"
 
-	# 7. 错误日志摘要
-	printf '\n%b7. 最近错误日志摘要%b\n' "$BOLD" "$NC"
+	# 7. 外网端口连通性与被墙对照
+	printf '\n%b7. 外网端口连通性与被墙对照%b\n' "$BOLD" "$NC"
+	if ((node_cnt == 0)); then
+		_doc_ok "暂无已配置节点，跳过外网端口检测。"
+	else
+		if [[ -z "${XRAYCTL_OFFLINE:-}" || -n "${XRAYCTL_PUBLIC_IP:-}" ]]; then
+			case "$PUBLIC_HOST_MODE" in
+			ipv4) refresh_public_ip_cache 4 ;;
+			ipv6) refresh_public_ip_cache 6 ;;
+			auto) refresh_public_ip_cache auto ;;
+			esac
+		fi
+		local seen_eps="" probed_cnt=0 api_down=0 ep_key probe_rc=0
+		while IFS= read -r tag; do
+			[[ -n "$tag" ]] || continue
+			node_resolve_public_endpoint "$tag" || continue
+			if [[ "$NODE_EP_LISTEN" == "127.0.0.1" || "$NODE_EP_LISTEN" == "::1" ]]; then
+				_doc_ok "节点 ${tag} 仅监听本机回环 (${NODE_EP_LISTEN}:${NODE_EP_PORT})，跳过外网探测"
+				continue
+			fi
+			ep_key="${NODE_EP_HOST}:${NODE_EP_PORT}/${NODE_EP_TRANSPORT}"
+			if [[ "$seen_eps" == *"|${ep_key}|"* ]]; then
+				continue
+			fi
+			seen_eps+="|${ep_key}|"
+
+			if [[ "$NODE_EP_TRANSPORT" == "udp" ]] || is_private_or_loopback_host "$NODE_EP_HOST" || is_valid_ipv6 "$NODE_EP_HOST"; then
+				doctor_check_port_reachability "$NODE_EP_HOST" "$NODE_EP_PORT" "$NODE_EP_TRANSPORT" "节点 ${tag}: " || true
+				continue
+			fi
+
+			# 防止多节点触发 Check-Host 频率限制：自动最多探测前 3 个公网 TCP 入口，其余直接给对照链接与单独命令
+			if ((api_down == 1 || probed_cnt >= 3)); then
+				_doc_ok "节点 ${tag} (${NODE_EP_HOST}:${NODE_EP_PORT}/tcp) 可执行 'xr ping ${tag}' 单独探测"
+				doctor_print_ping_pe_hint "$NODE_EP_HOST" "$NODE_EP_PORT"
+				continue
+			fi
+
+			probe_rc=0
+			doctor_check_port_reachability "$NODE_EP_HOST" "$NODE_EP_PORT" "$NODE_EP_TRANSPORT" "节点 ${tag}: " || probe_rc=$?
+			((probed_cnt += 1))
+			((probe_rc == 2)) && api_down=1
+		done < <(list_node_tags)
+	fi
+
+	# 8. 错误日志摘要
+	printf '\n%b8. 最近错误日志摘要%b\n' "$BOLD" "$NC"
 	if [[ -s "$XRAY_ERROR_LOG" ]]; then
 		local recent_err
 		recent_err="$(tail -n 15 "$XRAY_ERROR_LOG" 2>/dev/null || true)"
@@ -239,9 +627,9 @@ doctor_run() {
 	print_line
 	if ((issues == 0)); then
 		log_ok "体检完成：未发现阻塞性异常。"
-		printf '  %b若客户端仍连不上，请按顺序做 2 步外部排查:%b\n' "$GRAY" "$NC"
-		printf '    1) 若使用带安全组/云防火墙的云厂商（AWS / 阿里云 / 腾讯云 / Oracle 等），确认网页后台已放行上方端口（搬瓦工 / DMIT / Vultr 等默认全放行 VPS 可跳过）；\n'
-		printf '    2) 在本地电脑或在线 TCP 端口检测工具（如 ping.pe / itdog.cn）测试 %s 对应端口是否可达（若国外通、国内不通则可能 IP 或端口受限）。\n' "$resolved_host"
+		printf '  %b若客户端仍连不上，请按顺序核对:%b\n' "$GRAY" "$NC"
+		printf '    1) 核对上方「7. 外网端口连通性与被墙对照」中的 Check-Host 结果与 tcp.ping.pe 国内三网状态（随时可用 '\''xr ping'\'' 复测）；\n'
+		printf '    2) 若外网也超时，请检查云厂商网页控制台安全组 / 云防火墙是否已放行对应端口（搬瓦工 / DMIT / Vultr 等默认全放行 VPS 可跳过）。\n'
 	else
 		log_warn "体检完成：共发现 ${issues} 项异常，请按上方红色 [异常] 提示逐项排查。"
 	fi
