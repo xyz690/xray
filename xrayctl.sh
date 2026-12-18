@@ -35,7 +35,7 @@ Xray 管理工具 (xr ${XRAYCTL_VERSION})
   xr list                   列出全部已配置节点
   xr info [tag] [user]      查看节点详细参数、分享链接与二维码
   xr url [tag] [user]       仅输出节点分享链接（便于脚本复制）
-  xr qr [tag] [user]        输出节点终端二维码
+  xr qr [tag] [user] [--ansi|--utf8]  输出节点终端二维码（默认自动适配宽度）
   xr export [--base64]      批量导出全部节点与多用户分享链接
   xr add [协议] [选项...]    添加新节点（不带参数进入中文向导）
   xr edit [tag]             修改已有节点参数或管理节点多用户
@@ -63,6 +63,10 @@ Xray 管理工具 (xr ${XRAYCTL_VERSION})
 支持的协议代号:
   抗封锁公网: vless-reality, vless-xhttp-reality, vless-xhttp-tls, hysteria2
   内网与中转: ss2022, socks5, http, vmess-tcp, dokodemo
+
+文档与问题反馈:
+  项目文档: ${XRAYCTL_WIKI_URL}
+  问题反馈: ${XRAYCTL_ISSUES_URL}
 EOF
 }
 
@@ -105,10 +109,26 @@ main() {
 		node_share_url "$tag" "${2:-}" || die "节点 ${tag} 为端口转发类型，无客户端分享链接。"
 		;;
 	qr | q)
-		local tag url
-		tag="$(_select_node_tag "${1:-}")" || exit 1
-		url="$(node_share_url "$tag" "${2:-}")" || die "节点 ${tag} 无客户端分享链接。"
-		print_qr_text "$url"
+		local tag="" uref="" qr_mode="auto" url="" hint_cmd="xr qr"
+		while (($# > 0)); do
+			case "$1" in
+			--ansi) qr_mode="ansi"; shift ;;
+			--utf8) qr_mode="utf8"; shift ;;
+			-*) die "未知 qr 参数: $1（支持: --ansi | --utf8）" ;;
+			*)
+				if [[ -z "$tag" ]]; then
+					tag="$1"
+				elif [[ -z "$uref" ]]; then
+					uref="$1"
+				fi
+				shift
+				;;
+			esac
+		done
+		tag="$(_select_node_tag "$tag")" || exit 1
+		url="$(node_share_url "$tag" "$uref")" || die "节点 ${tag} 无客户端分享链接。"
+		hint_cmd="xr qr ${tag}${uref:+ ${uref}}"
+		print_qr_text "$url" "$qr_mode" "$hint_cmd"
 		;;
 	export | exp)
 		cmd_export "$@"

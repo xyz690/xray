@@ -4,10 +4,10 @@
 
 set -euo pipefail
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[0;33m'
-CYAN='\033[0;36m'
+RED='\033[91m'
+GREEN='\033[92m'
+YELLOW='\033[93m'
+CYAN='\033[96m'
 BOLD='\033[1m'
 NC='\033[0m'
 
@@ -212,14 +212,14 @@ main() {
 	print_line
 	firewall_print_summary
 	print_line
-	printf '%b常用快捷命令:%b\n' "$BOLD" "$NC"
-	printf '  %bxr%b (完整命令 %bxrayctl%b)   打开中文交互管理菜单\n' "$GREEN" "$NC" "$GREEN" "$NC"
-	printf '  %bxr info%b              随时查看节点参数与二维码\n' "$GREEN" "$NC"
-	printf '  %bxr export%b            批量导出全部节点链接（便于一次性粘贴导入）\n' "$GREEN" "$NC"
-	printf '  %bxr user%b              单节点多用户管理（共享端口，给多设备/亲友独立分配）\n' "$GREEN" "$NC"
-	printf '  %bxr add%b               添加 XHTTP / Hysteria2 / SS-2022 等更多节点\n' "$GREEN" "$NC"
-	printf '  %bxr ping%b              检测节点外网端口连通性与国内被墙对照\n' "$GREEN" "$NC"
-	printf '  %bxr doctor%b            连不上时一键体检排查原因\n\n' "$GREEN" "$NC"
+	printf '%b常用命令:%b\n' "$BOLD" "$NC"
+	printf '  %bxr%b            打开管理菜单（完整命令: %bxrayctl%b）\n' "$GREEN" "$NC" "$GREEN" "$NC"
+	printf '  %bxr info%b       查看节点参数与二维码\n' "$GREEN" "$NC"
+	printf '  %bxr export%b     批量导出全部节点链接\n' "$GREEN" "$NC"
+	printf '  %bxr add / user%b 添加节点 / 管理多用户\n' "$GREEN" "$NC"
+	printf '  %bxr ping%b       检测外网连通性与被墙对照\n' "$GREEN" "$NC"
+	printf '  %bxr doctor%b     一键体检与排错\n' "$GREEN" "$NC"
+	printf '%b问题反馈%b: %b%s%b\n\n' "$CYAN" "$NC" "$CYAN" "$XRAYCTL_ISSUES_URL" "$NC"
 }
 
 main "$@"

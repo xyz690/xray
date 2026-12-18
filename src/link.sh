@@ -195,15 +195,163 @@ node_share_url() {
 	esac
 }
 
-# 打印终端二维码（依赖 qrencode）
-# 参数: $1 分享链接字符串
-print_qr_text() {
-	local text="$1"
-	if command -v qrencode >/dev/null 2>&1; then
-		qrencode -t ANSIUTF8 -m 1 "$text"
-	else
-		log_warn "未安装 qrencode，跳过终端二维码输出（可直接复制上方链接导入客户端）。"
+# 探测当前终端行列数，结果写入全局变量 QR_TERM_ROWS / QR_TERM_COLS（无法探测时为 0）
+# 支持通过 XRAYCTL_TERM_LINES / XRAYCTL_TERM_COLS 覆盖（用于自动化测试或显式指定）
+_qr_detect_term_size() {
+	QR_TERM_ROWS=0
+	QR_TERM_COLS=0
+	local tty_sz="" r="" c=""
+
+	if [[ "${XRAYCTL_TERM_LINES:-}" =~ ^[1-9][0-9]*$ ]]; then
+		QR_TERM_ROWS="$XRAYCTL_TERM_LINES"
 	fi
+	if [[ "${XRAYCTL_TERM_COLS:-}" =~ ^[1-9][0-9]*$ ]]; then
+		QR_TERM_COLS="$XRAYCTL_TERM_COLS"
+	fi
+	if ((QR_TERM_ROWS > 0 && QR_TERM_COLS > 0)); then
+		return 0
+	fi
+
+	# 仅在关联到交互终端时查询 TTY 尺寸，避免非交互管道/测试受外部控制终端干扰
+	if [[ -t 0 || -t 1 || -t 2 ]]; then
+		if [[ -r /dev/tty ]]; then
+			tty_sz="$({ stty size </dev/tty; } 2>/dev/null || true)"
+			if [[ -n "$tty_sz" ]]; then
+				read -r r c <<<"$tty_sz" || true
+				if ((QR_TERM_ROWS == 0)) && [[ "$r" =~ ^[1-9][0-9]*$ ]]; then
+					QR_TERM_ROWS="$r"
+				fi
+				if ((QR_TERM_COLS == 0)) && [[ "$c" =~ ^[1-9][0-9]*$ ]]; then
+					QR_TERM_COLS="$c"
+				fi
+			fi
+		fi
+		if ((QR_TERM_COLS == 0)) && command -v tput >/dev/null 2>&1; then
+			c="$(tput cols 2>/dev/null || true)"
+			if [[ "$c" =~ ^[1-9][0-9]*$ ]]; then
+				QR_TERM_COLS="$c"
+			fi
+		fi
+		if ((QR_TERM_ROWS == 0)) && command -v tput >/dev/null 2>&1; then
+			r="$(tput lines 2>/dev/null || true)"
+			if [[ "$r" =~ ^[1-9][0-9]*$ ]]; then
+				QR_TERM_ROWS="$r"
+			fi
+		fi
+	fi
+
+	if ((QR_TERM_ROWS == 0)) && [[ "${LINES:-}" =~ ^[1-9][0-9]*$ ]]; then
+		QR_TERM_ROWS="$LINES"
+	fi
+	if ((QR_TERM_COLS == 0)) && [[ "${COLUMNS:-}" =~ ^[1-9][0-9]*$ ]]; then
+		QR_TERM_COLS="$COLUMNS"
+	fi
+	return 0
+}
+
+# 测量 qrencode 输出文本的可见列宽与总行数，结果写入全局变量 QR_OUT_COLS / QR_OUT_ROWS
+# 参数: $1 qrencode 输出内容
+_qr_measure_output() {
+	local qr_text="$1"
+	QR_OUT_COLS=0
+	QR_OUT_ROWS=0
+	[[ -z "$qr_text" ]] && return 0
+
+	local first_line="${qr_text%%$'\n'*}"
+	local plain_line
+	plain_line="$(printf '%s' "$first_line" | sed $'s/\033\\[[0-9;]*[A-Za-z]//g')"
+	QR_OUT_COLS=${#plain_line}
+
+	local nl_only="${qr_text//[^$'\n']/}"
+	QR_OUT_ROWS=$((${#nl_only} + 1))
+	return 0
+}
+
+# 打印终端二维码（依赖 qrencode）
+# 默认 auto 模式结合终端宽高自适应选择：
+#   - 若当前终端宽高足以一屏完整容纳纯空格 ANSI 二维码（-t ANSI），优先使用纯空格白底黑码（兼容 Xshell/PuTTY 零错位）；
+#   - 常见 30~45 行高终端一屏装不下约 60 行高的 ANSI 码，则自动使用紧凑模式 (-t ANSIUTF8 -m 2，约 30 行一屏完整展示)，
+#     并在下方给出 --ansi 切换提示供 Xshell 扫码变形时按需调用。
+# 参数: $1 分享链接字符串  $2 可选模式: auto(默认) | ansi | utf8  $3 可选提示命令(默认 "xr qr")
+print_qr_text() {
+	local text="$1" mode="${2:-auto}" hint_cmd="${3:-xr qr}"
+	if ! command -v qrencode >/dev/null 2>&1; then
+		log_warn "未安装 qrencode，跳过终端二维码输出（可直接复制上方链接导入客户端）。"
+		return 0
+	fi
+
+	case "$mode" in
+	utf8)
+		qrencode -t ANSIUTF8 -m 2 "$text"
+		return $?
+		;;
+	ansi | auto) ;;
+	*)
+		log_err "不支持的二维码渲染模式: ${mode}（可选: auto | ansi | utf8）"
+		return 1
+		;;
+	esac
+
+	_qr_detect_term_size
+
+	local qr_ansi="" ansi_cols=0 ansi_rows=0
+	qr_ansi="$(qrencode -t ANSI -m 2 "$text")" || return 1
+	_qr_measure_output "$qr_ansi"
+	ansi_cols="$QR_OUT_COLS"
+	ansi_rows="$QR_OUT_ROWS"
+
+	# 显式 --ansi：强制输出纯空格白底黑码（临界宽尝试 -m 1，仍不足则输出并提示）
+	if [[ "$mode" == "ansi" ]]; then
+		if ((QR_TERM_COLS > 0 && QR_TERM_COLS < ansi_cols)); then
+			local qr_m1="" m1_cols=0 m1_rows=0
+			qr_m1="$(qrencode -t ANSI -m 1 "$text")" || return 1
+			_qr_measure_output "$qr_m1"
+			m1_cols="$QR_OUT_COLS"
+			m1_rows="$QR_OUT_ROWS"
+			if ((QR_TERM_COLS >= m1_cols)); then
+				printf '%s\n' "$qr_m1"
+				if ((QR_TERM_ROWS > 0 && QR_TERM_ROWS < m1_rows)); then
+					printf '%b提示%b: 二维码 %d 行 > 当前终端 %d 行，请按 Ctrl+滚轮 缩小字号后扫码。\n' \
+						"$CYAN" "$NC" "$m1_rows" "$QR_TERM_ROWS"
+				fi
+				return 0
+			fi
+			printf '%s\n' "$qr_ansi"
+			printf '%b提示%b: 终端宽度 %d 列 < 所需 %d 列（可能已折行），请拉宽窗口或缩小字号重扫。\n' \
+				"$CYAN" "$NC" "$QR_TERM_COLS" "$ansi_cols"
+			return 0
+		fi
+		printf '%s\n' "$qr_ansi"
+		if ((QR_TERM_ROWS > 0 && QR_TERM_ROWS < ansi_rows)); then
+			printf '%b提示%b: 二维码 %d 行 > 当前终端 %d 行，请按 Ctrl+滚轮 缩小字号后扫码。\n' \
+				"$CYAN" "$NC" "$ansi_rows" "$QR_TERM_ROWS"
+		fi
+		return 0
+	fi
+
+	# auto 模式：仅在终端宽、高同时足以一屏容纳时优先输出纯空格 ANSI 码，避免普通窗口刷屏截断
+	if ((QR_TERM_COLS >= ansi_cols && QR_TERM_ROWS >= ansi_rows)); then
+		printf '%s\n' "$qr_ansi"
+		return 0
+	fi
+
+	# 临界宽高下尝试 -m 1（省 4 列 2 行）
+	if ((QR_TERM_COLS > 0 && QR_TERM_ROWS > 0)); then
+		local qr_ansi_m1="" m1_cols=0 m1_rows=0
+		qr_ansi_m1="$(qrencode -t ANSI -m 1 "$text")" || return 1
+		_qr_measure_output "$qr_ansi_m1"
+		m1_cols="$QR_OUT_COLS"
+		m1_rows="$QR_OUT_ROWS"
+		if ((QR_TERM_COLS >= m1_cols && QR_TERM_ROWS >= m1_rows)); then
+			printf '%s\n' "$qr_ansi_m1"
+			return 0
+		fi
+	fi
+
+	# 常见 30~45 行高终端或非 TTY 场景默认输出紧凑模式（一屏完整显示，不滚出屏幕）
+	qrencode -t ANSIUTF8 -m 2 "$text"
+	printf '%b提示%b: Xshell 如扫码变形，可缩小字号执行 '\''%s --ansi'\'' 或直接复制上方链接。\n' \
+		"$CYAN" "$NC" "$hint_cmd"
 }
 
 # 按终端视觉宽度对齐输出单行节点参数（中英文混排冒号严格对齐，方便对照客户端逐项填写）
@@ -218,7 +366,7 @@ _info_row() {
 	if [[ -n "$color" ]]; then
 		printf '  %s%s: %b%s%b\n' "$label" "$spaces" "$color" "$value" "$NC"
 	else
-		printf '  %s%s: %s\n' "$label" "$spaces" "$value"
+		printf '  %s%s: %b%s%b\n' "$label" "$spaces" "$BOLD" "$value" "$NC"
 	fi
 }
 
@@ -393,20 +541,29 @@ node_print_info() {
 	local url=""
 	if url="$(node_share_url "$tag" "$user_ref" 2>/dev/null)"; then
 		print_line
-		printf '%b分享链接（直接复制到客户端导入）:%b\n' "$YELLOW" "$NC"
+		printf '%b%b分享链接（直接复制到客户端导入）:%b\n' "$BOLD" "$YELLOW" "$NC"
 		printf '%s\n' "$url"
 		if [[ "$mode" != "no-qr" ]]; then
-			printf '\n%b客户端扫码导入:%b\n' "$YELLOW" "$NC"
-			print_qr_text "$url"
+			local qr_hint="xr qr ${tag}"
+			if ((ucount > 1)) && [[ -n "$uname" ]]; then
+				qr_hint="xr qr ${tag} ${uname}"
+			fi
+			printf '\n%b%b客户端扫码导入:%b\n' "$BOLD" "$YELLOW" "$NC"
+			print_qr_text "$url" "auto" "$qr_hint"
 		fi
 		if ((ucount > 1)) && [[ -z "$user_ref" ]]; then
 			print_line
-			printf '%b提示%b: 该节点共有 %d 个用户，查看其他用户请用: xr user info %s <用户名>\n' "$GRAY" "$NC" "$ucount" "$tag"
+			printf '%b提示%b: 该节点共有 %d 个用户，查看其他用户请用: xr user info %s <用户名>\n' "$CYAN" "$NC" "$ucount" "$tag"
 		fi
 		print_line
-		printf '%b快速导入%b: 电脑端 v2rayN 复制上方链接按 Ctrl+V；手机端 v2rayNG / Shadowrocket / Karing 扫码或点「+」从剪贴板导入后开启代理（如终端二维码变形扫不出，直接复制链接更稳）。\n' "$GRAY" "$NC"
-		printf '%b推荐客户端%b: Windows/Linux/macOS 用 v2rayN / Karing；Android 用 v2rayNG / Karing；iOS 用 Shadowrocket / Happ / Karing（请保持内核较新）。\n' "$GRAY" "$NC"
-		printf '%b免折腾备选%b: 嫌自建维护麻烦或担心被墙，可了解搬瓦工官方免维护线路 JMS (CN2 GIA): %bhttps://www.itblogcn.com/article/1012.html%b\n' "$GRAY" "$NC" "$CYAN" "$NC"
+		printf '%b快速导入%b:\n' "$CYAN" "$NC"
+		printf '  %b电脑端 %b: 复制上方链接，在 v2rayN 中按 Ctrl+V 粘贴导入\n' "$BOLD" "$NC"
+		printf '  %b手机端 %b: 扫码或点「+」从剪贴板导入，然后开启代理\n' "$BOLD" "$NC"
+		printf '\n%b推荐客户端%b（请保持内核较新）:\n' "$CYAN" "$NC"
+		printf '  %b桌面端 %b: v2rayN / Karing (Windows / macOS / Linux)\n' "$BOLD" "$NC"
+		printf '  %bAndroid%b: v2rayNG / Karing\n' "$BOLD" "$NC"
+		printf '  %biOS    %b: Shadowrocket / Happ / Karing\n' "$BOLD" "$NC"
+		printf '\n%b速度慢/怕被墙？推荐使用 JMS CN2 GIA 高速线路:%b %bhttps://www.itblogcn.com/article/1012.html%b\n' "$YELLOW" "$NC" "$CYAN" "$NC"
 	fi
 }
 

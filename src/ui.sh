@@ -206,7 +206,7 @@ cmd_add() {
 			if ((opt_auto == 1)); then
 				sni="$default_sni"
 			else
-				printf '%b提示%b: REALITY 会借用目标网站的真实 TLS 证书，直接回车使用已实测可用的默认域名即可。\n' "$GRAY" "$NC"
+				printf '%b提示%b: 直接回车使用默认伪装域名即可。\n' "$CYAN" "$NC"
 				sni="$(prompt_input "REALITY 伪装目标域名 (SNI)" "$default_sni")"
 			fi
 		fi
@@ -226,7 +226,7 @@ cmd_add() {
 			'{type:$type, public_key:$pbk, fingerprint:$fp}')"
 		write_node_atomic "$tag" "$inbound_json" "$meta_json" || return 1
 		if [[ "$port" != "443" ]]; then
-			log_info "提示: 当前 REALITY 节点监听 ${port}/tcp（非默认 443）；若服务商启用了安全组/云防火墙（如 AWS/阿里云/腾讯云/Oracle），请同步放行 ${port}/tcp（默认全放行的 VPS 可忽略）。"
+			log_info "云安全组请同步放行端口: ${YELLOW}${port}/tcp${NC}（默认全放行 VPS 忽略）"
 		fi
 		;;
 
@@ -308,7 +308,7 @@ cmd_add() {
 				fi
 				write_node_atomic "$conflict_tag" "$c_inbound" "$c_meta_json" || return 1
 				_apply_runtime_changes quiet || true
-				log_ok "已将节点 '${conflict_tag}' 迁移至端口 ${new_alt_port}/tcp（请记得更新该节点的客户端端口；如服务商启用了安全组/云防火墙，请同步放行 ${new_alt_port}/tcp）。"
+				log_ok "已将节点 '${conflict_tag}' 迁移至 ${new_alt_port}/tcp（请同步更新客户端端口与云安全组）"
 			else
 				log_info "已取消添加 VLESS-XHTTP-TLS（你也可先手动运行 'xr edit ${conflict_tag}' 修改其端口后再重试）。"
 				return 1
@@ -399,7 +399,7 @@ cmd_add() {
 				fi
 			fi
 			if [[ -z "$hop" ]]; then
-				if prompt_confirm "是否启用 UDP 端口跳跃（可缓解运营商 UDP 限速；如服务商启用了安全组/云防火墙需同步放行对应 UDP 端口段，不想折腾可先选 N）？" "y"; then
+				if prompt_confirm "是否启用 UDP 端口跳跃（防运营商限速，有云安全组需放行对应端口段）？" "y"; then
 					hop="$(prompt_input "端口跳跃范围（格式: 起始-结束）" "20000-50000")"
 				fi
 			fi
@@ -959,11 +959,29 @@ cmd_user() {
 		node_share_url "$tag" "$uref" || die "节点 ${tag} 无客户端分享链接。"
 		;;
 	qr | q)
-		local tag uref url
-		tag="$(_select_node_tag "${1:-}")" || return 1
-		uref="$(_select_node_user "$tag" "${2:-}")" || return 1
+		local tag="" uref="" qr_mode="auto" url=""
+		while (($# > 0)); do
+			case "$1" in
+			--ansi) qr_mode="ansi"; shift ;;
+			--utf8) qr_mode="utf8"; shift ;;
+			-*)
+				log_err "未知 user qr 参数: $1（支持: --ansi | --utf8）"
+				return 1
+				;;
+			*)
+				if [[ -z "$tag" ]]; then
+					tag="$1"
+				elif [[ -z "$uref" ]]; then
+					uref="$1"
+				fi
+				shift
+				;;
+			esac
+		done
+		tag="$(_select_node_tag "$tag")" || return 1
+		uref="$(_select_node_user "$tag" "$uref")" || return 1
 		url="$(node_share_url "$tag" "$uref")" || die "节点 ${tag} 无客户端分享链接。"
-		print_qr_text "$url"
+		print_qr_text "$url" "$qr_mode" "xr user qr ${tag} ${uref}"
 		;;
 	*)
 		log_err "未知 user 子命令: ${action}（支持: list | add | del | info | url | qr）"
@@ -1288,7 +1306,7 @@ cmd_backup() {
 	local out_path="${1:-}" saved=""
 	saved="$(config_backup "$out_path")" || return 1
 	log_ok "配置已备份至: ${saved}"
-	printf '  %b提示%b: 换机或重装系统后，将此文件复制到新服务器并执行: xr restore %s\n' "$GRAY" "$NC" "$saved"
+	printf '  %b恢复命令%b: xr restore %s\n' "$CYAN" "$NC" "$saved"
 }
 
 # 一键从备份归档恢复配置（经 xray run -test 预校验，失败不破坏现网）
@@ -1356,8 +1374,9 @@ cmd_uninstall() {
 
 	rm -f "$XRAY_BIN" "$XRAYCTL_BIN" "$XRAYCTL_SHORT_BIN"
 	rm -rf "$XRAY_ASSET_DIR" "$XRAY_CONF_DIR" "$XRAY_LOG_DIR" "$XRAYCTL_DIR"
-	log_ok "Xray 及 xr 管理脚本已彻底卸载干净。"
-	printf '%b提示%b: 感谢使用 xr！如果觉得自建维护麻烦，可了解官方免维护线路 JMS (CN2 GIA): %bhttps://www.itblogcn.com/article/1012.html%b\n' "$GRAY" "$NC" "$CYAN" "$NC"
+	log_ok "Xray 及 xr 管理脚本已彻底卸载。"
+	printf '%b问题反馈%b: %b%s%b\n' "$CYAN" "$NC" "$CYAN" "$XRAYCTL_ISSUES_URL" "$NC"
+	printf '%b速度慢/怕被墙？推荐使用 JMS CN2 GIA 高速线路:%b %bhttps://www.itblogcn.com/article/1012.html%b\n' "$YELLOW" "$NC" "$CYAN" "$NC"
 }
 
 # 节点与任意 IP:端口 的外网连通性与被墙对照检测（xr ping [tag|all|port|host:port]）

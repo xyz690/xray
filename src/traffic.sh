@@ -203,9 +203,9 @@ traffic_show() {
 	_traffic_render_section "出站流量 (Outbound)" "outbound" "$tsv"
 	_traffic_render_section "用户流量 (User)" "user" "$tsv"
 
-	printf '\n  %b说明%b: 统计数据保存在 Xray 内存中，重启 Xray 服务或执行 reset 后将重新归零。\n' "$GRAY" "$NC"
+	printf '\n  %b说明%b: 统计存于内存，重启 Xray 或 reset 后归零。\n' "$CYAN" "$NC"
 	if _traffic_has_duplicate_emails; then
-		printf '  %b提示%b: 检测到多个节点存在同名用户（如默认 default），User 表会按 email 全局合并；按节点区分请参考上方 Inbound 表。\n' "$GRAY" "$NC"
+		printf '  %b提示%b: 多节点存在同名用户，User 表按 email 全局合并（按节点请看 Inbound 表）。\n' "$CYAN" "$NC"
 	fi
 }
 

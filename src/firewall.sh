@@ -346,7 +346,9 @@ firewall_sync() {
 	done < <(_firewall_read_state)
 
 	if [[ "$backend" == "none" ]]; then
-		[[ "$quiet" == "quiet" ]] || log_info "未检测到启用中的本地防火墙（若服务商控制台启用了安全组/云防火墙，请同步放行对应端口；默认全放行的 VPS 无需操作）。"
+		if [[ "$quiet" != "quiet" ]]; then
+			printf '%b[信息]%b 本地防火墙: %b未启用%b（如有云安全组请放行节点端口）\n' "$CYAN" "$NC" "$YELLOW" "$NC"
+		fi
 		return 0
 	fi
 
@@ -413,12 +415,19 @@ firewall_print_summary() {
 		[[ -n "$spec" ]] && ports+=("$spec")
 	done < <(firewall_collect_ports)
 
-	printf '  本地防火墙: %b%s%b\n' "$CYAN" "$backend" "$NC"
-	if ((${#ports[@]} > 0)); then
-		printf '  对外需放行端口: %b%s%b\n' "$YELLOW" "${ports[*]}" "$NC"
-		printf '  %b提示%b: 若服务商启用了安全组/云防火墙（如 AWS / 阿里云 / 腾讯云 / Oracle 等），请在网页控制台同步放行上述端口；搬瓦工 / DMIT / Vultr 等默认全放行的 VPS 无需额外操作。\n' "$GRAY" "$NC"
+	if [[ "$backend" == "none" ]]; then
+		printf '  本地防火墙 : %b未启用%b\n' "$YELLOW" "$NC"
 	else
-		printf '  对外需放行端口: 无（当前仅监听本机或尚未添加节点）\n'
+		printf '  本地防火墙 : %b已启用 (%s)%b\n' "$GREEN" "$backend" "$NC"
+	fi
+	if ((${#ports[@]} > 0)); then
+		if [[ "$backend" == "none" ]]; then
+			printf '  需放行端口 : %b%s%b（如有云安全组请放行）\n' "$YELLOW" "${ports[*]}" "$NC"
+		else
+			printf '  需放行端口 : %b%s%b（本地已放行，有云安全组请同步放行）\n' "$YELLOW" "${ports[*]}" "$NC"
+		fi
+	else
+		printf '  需放行端口 : %b无%b\n' "$GRAY" "$NC"
 	fi
 }
 

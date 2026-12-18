@@ -1,14 +1,19 @@
 # 通用日志、环境探测、参数校验与随机数工具库（被 source 时无副作用）
 
-# 终端颜色定义
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[0;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-GRAY='\033[0;90m'
+# 终端颜色定义（采用高亮度 ANSI 91-96 色且不带前置 0;，既提升黑底终端清晰度，也避免重置前置 $BOLD 加粗）
+RED='\033[91m'
+GREEN='\033[92m'
+YELLOW='\033[93m'
+BLUE='\033[94m'
+CYAN='\033[96m'
+# 次要元素（分隔线、已关闭等）使用标准浅灰 (\033[37m)，避免 90m/2m 在 Xshell 黑底发暗发虚
+GRAY='\033[37m'
 BOLD='\033[1m'
 NC='\033[0m'
+
+# 项目公开问题反馈与文档地址
+XRAYCTL_ISSUES_URL='https://github.com/xyz690/xray/issues'
+XRAYCTL_WIKI_URL='https://github.com/xyz690/xray/wiki'
 
 # 输出普通信息
 log_info() { printf '%b[信息]%b %s\n' "$CYAN" "$NC" "$*"; }

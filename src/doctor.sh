@@ -184,17 +184,14 @@ probe_port_check_host() {
 doctor_print_ping_pe_hint() {
 	local host="$1" port="$2"
 	if is_valid_ipv6 "$host"; then
-		printf '    %bIPv6 排查提示%b: 在线 TCP 探测接口对裸 IPv6 支持有限，建议在本地支持 IPv6 的网络用客户端直测，或执行: nc -6 -zv %s %s\n' \
-			"$GRAY" "$NC" "$host" "$port"
+		printf '         %bIPv6 提示   %b: 在线 TCP 接口对裸 IPv6 支持有限，建议客户端直测或执行: nc -6 -zv %s %s\n' \
+			"$CYAN" "$NC" "$host" "$port"
 		return 0
 	fi
-	printf '    %b国内/被墙对照（请复制到本地浏览器打开）:%b\n' "$CYAN" "$NC"
-	printf '      - tcp.ping.pe (海内外直观对比): %bhttps://tcp.ping.pe/%s:%s%b\n' "$BOLD" "$host" "$port" "$NC"
-	printf '      - ITDog (国内三网详细检测)    : https://www.itdog.cn/tcping/\n'
-	printf '    %b判定参考%b: 外网通 + 国内三网全红 ≈ IP 或该端口被墙（可先用 '\''xr edit'\'' 换端口复测）；内外网均不通 = 检查云安全组 / 防火墙 / 服务监听。\n' \
-		"$GRAY" "$NC"
-	printf '    %b免折腾备选%b: 长期被墙或晚高峰拥堵不想折腾换机？可了解官方免被墙线路 JMS: %bhttps://www.itblogcn.com/article/1012.html%b\n' \
-		"$GRAY" "$NC" "$CYAN" "$NC"
+	printf '\n  %b[国内自查]%b 复制链接到浏览器打开，核对国内是否被墙:\n' "$CYAN" "$NC"
+	printf '         %btcp.ping.pe %b: %bhttps://tcp.ping.pe/%s:%s%b\n' "$CYAN" "$NC" "$BOLD" "$host" "$port" "$NC"
+	printf '         %bITDog 三网  %b: https://www.itdog.cn/tcping/\n' "$CYAN" "$NC"
+	printf '         %b判定口诀    %b: 海外通 + 国内全红 = 端口/IP 被墙（用 '\''xr edit'\'' 换端口复测）\n' "$CYAN" "$NC"
 }
 
 # 对指定公网地址与端口执行外网连通性检测并输出中文报告与被墙对照链接
@@ -204,8 +201,8 @@ doctor_check_port_reachability() {
 	local host="$1" port="$2" transport="${3:-tcp}" prefix="${4:-}"
 
 	if [[ "$transport" == "udp" ]]; then
-		_doc_warn "${prefix}纯 UDP 协议 (${host}:${port}/udp)，Check-Host / tcp.ping.pe 等在线接口仅支持 TCP，无法直接探测 UDP 端口。"
-		printf '    %b排查提示%b: 请确认云厂商安全组/防火墙已放行 %s/udp（及端口跳跃段），并直接使用客户端连接实测。\n' "$GRAY" "$NC" "$port"
+		_doc_warn "${prefix}纯 UDP 协议 (${host}:${port}/udp)，在线接口仅支持 TCP 探测。"
+		printf '         %b排查提示    %b: 请确认云安全组/防火墙已放行 %s/udp（及端口跳跃段），并用客户端直测。\n' "$CYAN" "$NC" "$port"
 		return 0
 	fi
 
@@ -227,36 +224,44 @@ doctor_check_port_reachability() {
 		return 0
 	fi
 
-	printf '  %b[探测]%b 正在通过 Check-Host 检测外网 TCP 连通性 (%s:%s)，请稍候...\n' "$CYAN" "$NC" "$host" "$port"
+	printf '  %b[探测]%b 正在通过 Check-Host 检测外网 TCP 连通性 (%s:%s)...\n' "$CYAN" "$NC" "$host" "$port"
 	local rc=0
 	probe_port_check_host "$host" "$port" 6 || rc=$?
 
 	case "$rc" in
 	0)
-		_doc_ok "${prefix}外网 TCP 端口可达 (${host}:${port})：${CHKHOST_OK}/${CHKHOST_DONE} 个海外节点连通，平均延迟 ${CHKHOST_AVG_MS} ms"
-		[[ -n "$CHKHOST_OK_COUNTRIES" ]] && printf '    %b连通地区%b: %s\n' "$GRAY" "$NC" "$CHKHOST_OK_COUNTRIES"
+		printf '\n'
+		_doc_ok "${prefix}外网 TCP 端口可达 (${host}:${port})"
+		printf '         %b海外结果    %b: %b%d/%d 个海外节点连通%b，平均延迟 %d ms\n' \
+			"$CYAN" "$NC" "$GREEN" "$CHKHOST_OK" "$CHKHOST_DONE" "$NC" "$CHKHOST_AVG_MS"
+		[[ -n "$CHKHOST_OK_COUNTRIES" ]] && printf '         %b连通地区    %b: %s\n' "$CYAN" "$NC" "$CHKHOST_OK_COUNTRIES"
 		if ((CHKHOST_FAIL > 0)); then
-			_doc_warn "另有 ${CHKHOST_FAIL} 个节点未连通${CHKHOST_FAIL_COUNTRIES:+ (${CHKHOST_FAIL_COUNTRIES})}，可能为个别地区线路抖动或区域阻断。"
+			printf '         %b未通节点    %b: %b%d 个未连通%b%s（可能为个别地区抖动）\n' \
+				"$YELLOW" "$NC" "$YELLOW" "$CHKHOST_FAIL" "$NC" "${CHKHOST_FAIL_COUNTRIES:+ (${CHKHOST_FAIL_COUNTRIES})}"
 		fi
-		[[ -n "$CHKHOST_REPORT_URL" ]] && printf '    %bCheck-Host 详情%b: %s\n' "$GRAY" "$NC" "$CHKHOST_REPORT_URL"
+		[[ -n "$CHKHOST_REPORT_URL" ]] && printf '         %b报告详情    %b: %s\n' "$CYAN" "$NC" "$CHKHOST_REPORT_URL"
 		doctor_print_ping_pe_hint "$host" "$port"
 		return 0
 		;;
 	1)
-		_doc_fail "${prefix}外网 TCP 端口不可达 (${host}:${port})：0/${CHKHOST_DONE} 个海外节点连通（主要错误: ${CHKHOST_TOP_ERR:-未知}）"
+		printf '\n'
+		_doc_fail "${prefix}外网 TCP 端口不可达 (${host}:${port})"
+		printf '         %b海外结果    %b: %b0/%d 个海外节点连通%b（错误: %s）\n' \
+			"$CYAN" "$NC" "$RED" "$CHKHOST_DONE" "$NC" "${CHKHOST_TOP_ERR:-未知}"
 		if grep -qi "timed out" <<<"$CHKHOST_TOP_ERR"; then
-			_doc_warn "排查建议: 海外节点全部连接超时！若本机端口正在监听，大概率是云厂商网页后台「安全组 / 云防火墙」未放行 ${port}/tcp（或服务器防火墙拦截）。"
+			printf '         %b排查建议    %b: 海外全部超时！请检查云厂商网页后台「安全组 / 云防火墙」是否放行 %s/tcp。\n' "$YELLOW" "$NC" "$port"
 		elif grep -qi "refused" <<<"$CHKHOST_TOP_ERR"; then
-			_doc_warn "排查建议: 连接被拒绝 (Connection refused)，流量已到达服务器但端口未在公网监听，请执行 'xr doctor' 检查服务状态与监听地址。"
+			printf '         %b排查建议    %b: 连接被拒绝，端口未在公网监听，请执行 '\''xr doctor'\'' 检查服务状态。\n' "$YELLOW" "$NC"
 		else
-			_doc_warn "排查建议: 请检查服务运行状态、本地防火墙、云安全组与域名 DNS 解析。"
+			printf '         %b排查建议    %b: 请检查服务状态、本地防火墙、云安全组与域名 DNS 解析。\n' "$YELLOW" "$NC"
 		fi
-		[[ -n "$CHKHOST_REPORT_URL" ]] && printf '    %bCheck-Host 详情%b: %s\n' "$GRAY" "$NC" "$CHKHOST_REPORT_URL"
+		[[ -n "$CHKHOST_REPORT_URL" ]] && printf '         %b报告详情    %b: %s\n' "$CYAN" "$NC" "$CHKHOST_REPORT_URL"
 		doctor_print_ping_pe_hint "$host" "$port"
 		return 1
 		;;
 	*)
-		_doc_warn "${prefix}Check-Host 外网探测暂不可用 (${CHKHOST_API_ERROR:-网络超时或频率受限})，请直接打开下方链接手动测试。"
+		printf '\n'
+		_doc_warn "${prefix}Check-Host 外网探测暂不可用 (${CHKHOST_API_ERROR:-网络超时或频率受限})，请直接用下方链接手动测试。"
 		doctor_print_ping_pe_hint "$host" "$port"
 		return 2
 		;;
@@ -314,13 +319,13 @@ doctor_post_node_check() {
 	if [[ "$NODE_EP_TRANSPORT" == "udp" ]]; then
 		local hop
 		hop="$(node_meta_get "$tag" '.hop_range' '')"
-		printf '%b连通性提示%b: 节点 %s 基于 UDP/QUIC（端口 %s/udp%s），在线 TCP 工具无法直接探测 UDP；如服务商启用安全组，请放行对应 UDP 端口后用客户端实测。\n' \
-			"$CYAN" "$NC" "$tag" "$NODE_EP_PORT" "${hop:+，端口跳跃 ${hop}/udp}"
+		printf '%b提示%b: 节点 %s 为 UDP 协议（%s/udp%s），请放行安全组 UDP 端口后用客户端直测。\n' \
+			"$CYAN" "$NC" "$tag" "$NODE_EP_PORT" "${hop:+，跳跃 ${hop}/udp}"
 		return 0
 	fi
 
 	if is_valid_ipv6 "$NODE_EP_HOST"; then
-		printf '%b连通性提示%b: 节点 %s 对外地址为 IPv6 (%s:%s)，建议在本地支持 IPv6 的网络直接用客户端实测。\n' \
+		printf '%b提示%b: 节点 %s 为 IPv6 (%s:%s)，请在 IPv6 网络用客户端直测。\n' \
 			"$CYAN" "$NC" "$tag" "$NODE_EP_HOST" "$NODE_EP_PORT"
 		return 0
 	fi
@@ -338,11 +343,11 @@ doctor_post_node_check() {
 		return 0
 	fi
 
-	if prompt_confirm "是否立即检测该节点外网端口连通性（Check-Host 外网探测 + tcp.ping.pe 被墙对照）？" "y"; then
+	if prompt_confirm "是否立即检测外网连通性（Check-Host + tcp.ping.pe）？" "y"; then
 		doctor_check_node_connectivity "$tag" || true
 	else
-		printf '%b提示%b: 后续随时可执行 '\''xr ping %s'\'' 检测外网连通性，或在浏览器打开 https://tcp.ping.pe/%s:%s 核对国内是否受限。\n' \
-			"$GRAY" "$NC" "$tag" "$NODE_EP_HOST" "$NODE_EP_PORT"
+		printf '%b提示%b: 随时可执行 '\''xr ping %s'\'' 复测，或访问 https://tcp.ping.pe/%s:%s\n' \
+			"$CYAN" "$NC" "$tag" "$NODE_EP_HOST" "$NODE_EP_PORT"
 	fi
 	return 0
 }
@@ -627,11 +632,12 @@ doctor_run() {
 	print_line
 	if ((issues == 0)); then
 		log_ok "体检完成：未发现阻塞性异常。"
-		printf '  %b若客户端仍连不上，请按顺序核对:%b\n' "$GRAY" "$NC"
-		printf '    1) 核对上方「7. 外网端口连通性与被墙对照」中的 Check-Host 结果与 tcp.ping.pe 国内三网状态（随时可用 '\''xr ping'\'' 复测）；\n'
-		printf '    2) 若外网也超时，请检查云厂商网页控制台安全组 / 云防火墙是否已放行对应端口（搬瓦工 / DMIT / Vultr 等默认全放行 VPS 可跳过）。\n'
+		printf '  %b仍连不上时按顺序核对:%b\n' "$BOLD" "$NC"
+		printf '    1) 核对第 7 节 Check-Host 与 tcp.ping.pe 状态（随时 '\''xr ping'\'' 复测）\n'
+		printf '    2) 若外网超时，检查云安全组 / 云防火墙是否放行对应端口\n'
 	else
-		log_warn "体检完成：共发现 ${issues} 项异常，请按上方红色 [异常] 提示逐项排查。"
+		log_warn "体检完成：发现 ${issues} 项异常，请按上方红色 [异常] 排查。"
 	fi
+	printf '  %b问题反馈%b: %b%s%b\n' "$CYAN" "$NC" "$CYAN" "$XRAYCTL_ISSUES_URL" "$NC"
 	return "$issues"
 }
